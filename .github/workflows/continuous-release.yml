@@ -106,6 +106,16 @@ jobs:
           cd "xls-${VERSION}-${RUNNER_OS@L}-${RUNNER_ARCH@L}/"
           [[ -f LICENSE ]]
           [[ -f THIRD_PARTY_NOTICES.txt ]]
+          [[ -f lib/libxls.so ]]
+          for header in \
+            c_api.h \
+            c_api_dslx.h \
+            c_api_format_preference.h \
+            c_api_ir_analysis.h \
+            c_api_ir_builder.h \
+            c_api_vast.h; do
+            [[ -f "include/xls/public/${header}" ]]
+          done
           for tool in \
             interpreter_main \
             ir_converter_main \
@@ -134,6 +144,65 @@ jobs:
             ./delay_info_main --delay_model="${model}" "/tmp/sha256_${model}.opt.ir" | head -n 5
           done
 
+      - name: Smoke test libxls C API
+        run: |
+          cd "xls-${VERSION}-${RUNNER_OS@L}-${RUNNER_ARCH@L}/"
+          cat << 'EOF' > /tmp/libxls_smoke.cc
+          #include <cstdio>
+          #include "xls/public/c_api.h"
+
+          int main(int argc, char* argv[]) {
+            xls_init_xls("libxls_smoke", argc, argv);
+            const char* dslx = "fn add1(x: u32) -> u32 { x + u32:1 }\n";
+            char* error = nullptr;
+            char* ir = nullptr;
+            if (!xls_convert_dslx_to_ir(dslx, "smoke.x", "smoke",
+                                        "xls/dslx/stdlib", nullptr, 0,
+                                        &error, &ir)) {
+              std::fprintf(stderr, "convert failed: %s\n",
+                           error ? error : "unknown");
+              xls_c_str_free(error);
+              return 1;
+            }
+            char* opt_ir = nullptr;
+            if (!xls_optimize_ir(ir, "__smoke__add1", &error, &opt_ir)) {
+              std::fprintf(stderr, "optimize failed: %s\n",
+                           error ? error : "unknown");
+              xls_c_str_free(error);
+              xls_c_str_free(ir);
+              return 1;
+            }
+            std::printf("%s\n", opt_ir);
+            xls_c_str_free(opt_ir);
+            xls_c_str_free(ir);
+            return 0;
+          }
+          EOF
+          g++ -std=c++17 -Iinclude /tmp/libxls_smoke.cc -Llib -lxls -Wl,-rpath,"${PWD}/lib" -o /tmp/libxls_smoke
+          /tmp/libxls_smoke
+          python3 -c 'import ctypes; lib = ctypes.CDLL("./lib/libxls.so"); assert hasattr(lib, "xls_optimize_ir")'
+
+      - name: Generate release changelog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PYTHONPATH=dist python3 -m unittest -v dist/generate_changelog_test.py
+          PREV_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          if [[ -n "${PREV_TAG}" && "${PREV_TAG}" != "${VERSION}" ]] && \
+             git rev-parse --verify --quiet "refs/tags/${PREV_TAG}" >/dev/null; then
+            echo "Generating changelog from previous GitHub release: ${PREV_TAG}"
+          else
+            PREV_TAG=""
+            echo "Auto-detecting previous tag via git describe"
+          fi
+          python3 dist/generate_changelog.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --from-tag "${PREV_TAG}" \
+            --to-ref HEAD \
+            --to-tag "${VERSION}" \
+            --output /tmp/release_notes.md
+          cat /tmp/release_notes.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         if: env.TAG_EXISTS == ''
@@ -141,7 +210,7 @@ jobs:
           tag_name: ${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
           prerelease: ${{ inputs.prerelease == true }}
-          generate_release_notes: true
+          body_path: /tmp/release_notes.md
           files: bazel-bin/dist/xls-${{ env.VERSION }}-*.tar.gz
 
       - name: Prune Bazel cache before saving
