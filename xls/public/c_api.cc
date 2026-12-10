@@ -71,6 +71,7 @@
 #include "xls/public/runtime_ir_opt_actions.h"
 #include "xls/solvers/z3_ir_translator.h"
 #include "xls/tools/codegen_flags.pb.h"
+#include "xls/tools/opt_flags.pb.h"
 #include "xls/tools/scheduling_options_flags.pb.h"
 
 struct xls_aot_exec_context {
@@ -215,6 +216,26 @@ bool xls_optimize_ir(const char* ir, const char* top, char** error_out,
   CHECK_NE(top, nullptr);
 
   absl::StatusOr<std::string> result = xls::OptimizeIr(ir, top);
+  return xls::ReturnStringHelper(result, error_out, ir_out);
+}
+
+bool xls_optimize_ir_with_flags(const char* ir, const char* opt_flags_proto,
+                                char** error_out, char** ir_out) {
+  CHECK_NE(ir, nullptr);
+  CHECK_NE(opt_flags_proto, nullptr);
+  CHECK_NE(error_out, nullptr);
+  CHECK_NE(ir_out, nullptr);
+
+  xls::OptFlagsProto opt_flags;
+  if (absl::Status parse_status =
+          xls::ParseTextProto(opt_flags_proto, /*file_name=*/"", &opt_flags);
+      !parse_status.ok()) {
+    *ir_out = nullptr;
+    *error_out = xls::ToOwnedCString(parse_status.ToString());
+    return false;
+  }
+
+  absl::StatusOr<std::string> result = xls::OptimizeIr(ir, opt_flags);
   return xls::ReturnStringHelper(result, error_out, ir_out);
 }
 

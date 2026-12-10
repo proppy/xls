@@ -66,6 +66,7 @@ cc_library(
     deps = [
         "//xls/passes:optimization_pass",
         "//xls/tools:opt",
+        "//xls/tools:opt_flags_cc_proto",
         "@abseil-cpp//absl/status:statusor",
     ],
 )
@@ -357,6 +358,7 @@ cc_library(
         "//xls/jit:llvm_type_converter",
         "//xls/solvers:z3_ir_translator",
         "//xls/tools:codegen_flags_cc_proto",
+        "//xls/tools:opt_flags_cc_proto",
         "//xls/tools:scheduling_options_flags_cc_proto",
         "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/base:core_headers",

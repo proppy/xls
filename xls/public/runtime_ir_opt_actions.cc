@@ -20,16 +20,21 @@
 #include "absl/status/statusor.h"
 #include "xls/passes/optimization_pass.h"
 #include "xls/tools/opt.h"
+#include "xls/tools/opt_flags.pb.h"
 
 namespace xls {
 
 absl::StatusOr<std::string> OptimizeIr(std::string_view ir,
+                                       const OptFlagsProto& opt_flags) {
+  return tools::OptimizeIrForTop(ir, opt_flags);
+}
+
+absl::StatusOr<std::string> OptimizeIr(std::string_view ir,
                                        std::string_view top) {
-  const tools::OptOptions options = {
-      .opt_level = xls::kMaxOptLevel,
-      .top = std::string(top),
-  };
-  return tools::OptimizeIrForTop(ir, options);
+  OptFlagsProto opt_flags;
+  opt_flags.set_opt_level(xls::kMaxOptLevel);
+  opt_flags.set_top(std::string(top));
+  return OptimizeIr(ir, opt_flags);
 }
 
 }  // namespace xls

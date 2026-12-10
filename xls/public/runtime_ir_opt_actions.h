@@ -19,11 +19,15 @@
 #include <string_view>
 
 #include "absl/status/statusor.h"
+#include "xls/tools/opt_flags.pb.h"
 
 namespace xls {
 
 absl::StatusOr<std::string> OptimizeIr(std::string_view ir,
                                        std::string_view top);
+
+absl::StatusOr<std::string> OptimizeIr(std::string_view ir,
+                                       const OptFlagsProto& opt_flags);
 
 }  // namespace xls
 

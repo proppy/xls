@@ -1542,6 +1542,82 @@ top fn f() -> bits[32] {
   EXPECT_EQ(std::string_view(opt_ir), kWant);
 }
 
+TEST(XlsCApiTest, OptimizeIrWithFlags) {
+  const std::string kPackage = R"(
+package p
+
+fn f() -> bits[32] {
+  one: bits[32] = literal(value=1)
+  ret result: bits[32] = add(one, one)
+}
+)";
+
+  const char* kOptFlags = R"(
+    top: "f"
+    delay_model: "unit"
+    area_model: "asap7"
+  )";
+
+  char* error = nullptr;
+  char* opt_ir = nullptr;
+  ASSERT_TRUE(xls_optimize_ir_with_flags(kPackage.c_str(), kOptFlags, &error,
+                                         &opt_ir))
+      << (error ? error : "");
+  absl::Cleanup free_opt_ir([opt_ir] { xls_c_str_free(opt_ir); });
+
+  ASSERT_EQ(error, nullptr);
+  ASSERT_NE(opt_ir, nullptr);
+
+  const std::string kWant = R"(package p
+
+top fn f() -> bits[32] {
+  ret result: bits[32] = literal(value=2, id=5)
+}
+)";
+
+  EXPECT_EQ(std::string_view(opt_ir), kWant);
+}
+
+TEST(XlsCApiTest, OptimizeIrWithFlagsInvalidTextproto) {
+  const std::string kPackage = R"(
+package p
+
+top fn f() -> bits[32] {
+  ret one: bits[32] = literal(value=1)
+}
+)";
+
+  char* error = nullptr;
+  char* opt_ir = nullptr;
+  ASSERT_FALSE(xls_optimize_ir_with_flags(
+      kPackage.c_str(), "not_a_real_field: 123", &error, &opt_ir));
+  absl::Cleanup free_error([error] { xls_c_str_free(error); });
+
+  EXPECT_EQ(opt_ir, nullptr);
+  ASSERT_NE(error, nullptr);
+}
+
+TEST(XlsCApiTest, OptimizeIrWithFlagsUnknownDelayModel) {
+  const std::string kPackage = R"(
+package p
+
+top fn f() -> bits[32] {
+  ret one: bits[32] = literal(value=1)
+}
+)";
+
+  char* error = nullptr;
+  char* opt_ir = nullptr;
+  ASSERT_FALSE(xls_optimize_ir_with_flags(
+      kPackage.c_str(), R"(delay_model: "nonexistent_delay_model")", &error,
+      &opt_ir));
+  absl::Cleanup free_error([error] { xls_c_str_free(error); });
+
+  EXPECT_EQ(opt_ir, nullptr);
+  ASSERT_NE(error, nullptr);
+  EXPECT_THAT(error, HasSubstr("nonexistent_delay_model"));
+}
+
 TEST(XlsCApiTest, MangleDslxName) {
   std::string module_name = "foo_bar";
   std::string function_name = "baz_bat";

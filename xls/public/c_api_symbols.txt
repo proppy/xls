@@ -324,6 +324,7 @@ xls_make_function_jit
 xls_mangle_dslx_name
 xls_mangle_dslx_name_full
 xls_optimize_ir
+xls_optimize_ir_with_flags
 xls_package_create
 xls_package_free
 xls_package_get_array_type

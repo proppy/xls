@@ -113,6 +113,15 @@ bool xls_convert_dslx_path_to_ir_with_warnings(
 bool xls_optimize_ir(const char* ir, const char* top, char** error_out,
                      char** ir_out);
 
+// Optimizes `ir` using options provided in `opt_flags_proto` (an
+// `xls.OptFlagsProto` in textproto format, e.g. `top: "f" delay_model:
+// "asap7" area_model: "asap7"`).
+//
+// Note: the returned IR string is owned by the caller and must be freed via
+// `xls_c_str_free`.
+bool xls_optimize_ir_with_flags(const char* ir, const char* opt_flags_proto,
+                                char** error_out, char** ir_out);
+
 bool xls_mangle_dslx_name(const char* module_name, const char* function_name,
                           char** error_out, char** mangled_out);
 

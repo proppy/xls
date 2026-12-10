@@ -80,13 +80,15 @@ jobs:
           restore-keys: |
             bazel-cache-release-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Test delay and area estimator models
+      - name: Test delay/area estimator models and C API
         run: |
           bazel test -c opt --local_ram_resources=12288 --test_output=errors -- \
             //xls/estimators/delay_model:delay_estimators_test \
             //xls/estimators/delay_model/models:all \
             //xls/estimators/area_model:area_estimators_test \
-            //xls/estimators/area_model/models:all
+            //xls/estimators/area_model/models:all \
+            //xls/public:c_api_test \
+            //xls/public:test_c_api_symbols
 
       - name: Build release archive
         run: |
@@ -172,15 +174,31 @@ jobs:
               xls_c_str_free(ir);
               return 1;
             }
-            std::printf("%s\n", opt_ir);
             xls_c_str_free(opt_ir);
+            const char* const kFlagsList[] = {
+                "top: \"__smoke__add1\" delay_model: \"gf180mcu_5v0\" area_model: \"gf180mcu_5v0\"",
+                "top: \"__smoke__add1\" delay_model: \"gf180mcu_3v3\" area_model: \"gf180mcu_3v3\"",
+            };
+            for (const char* flags : kFlagsList) {
+              char* opt_flags_ir = nullptr;
+              if (!xls_optimize_ir_with_flags(ir, flags, &error,
+                                              &opt_flags_ir)) {
+                std::fprintf(stderr, "optimize_with_flags failed: %s\n",
+                             error ? error : "unknown");
+                xls_c_str_free(error);
+                xls_c_str_free(ir);
+                return 1;
+              }
+              std::printf("%s\n", opt_flags_ir);
+              xls_c_str_free(opt_flags_ir);
+            }
             xls_c_str_free(ir);
             return 0;
           }
           EOF
           g++ -std=c++17 -Iinclude /tmp/libxls_smoke.cc -Llib -lxls -Wl,-rpath,"${PWD}/lib" -o /tmp/libxls_smoke
           /tmp/libxls_smoke
-          python3 -c 'import ctypes; lib = ctypes.CDLL("./lib/libxls.so"); assert hasattr(lib, "xls_optimize_ir")'
+          python3 -c 'import ctypes; lib = ctypes.CDLL("./lib/libxls.so"); assert hasattr(lib, "xls_optimize_ir"); assert hasattr(lib, "xls_optimize_ir_with_flags")'
 
       - name: Generate release changelog
         env:
