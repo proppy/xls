@@ -269,6 +269,7 @@ cc_test(
     shard_count = 16,
     deps = [
         ":bits",
+        ":bits_ops",
         ":function_builder",
         ":interval",
         ":interval_ops",
@@ -350,6 +351,7 @@ cc_test(
         "interval_set_test.cc",
     ],
     shard_count = 6,
+    tags = ["xls_benchmark"],
     deps = [
         ":bits",
         ":interval",
@@ -440,6 +442,7 @@ cc_test(
         "bits_test.cc",
     ],
     shard_count = 6,
+    tags = ["xls_benchmark"],
     deps = [
         ":bit_push_buffer",
         ":bits",
@@ -764,6 +767,7 @@ cc_library(
 cc_test(
     name = "topo_sort_test",
     srcs = ["topo_sort_test.cc"],
+    tags = ["xls_benchmark"],
     deps = [
         ":benchmark_support",
         ":bits",
@@ -1075,6 +1079,7 @@ cc_test(
         ":ir_test_base",
         ":node_util",
         ":op",
+        ":register",
         ":source_location",
         ":ternary",
         ":type_manager",
@@ -1467,6 +1472,7 @@ cc_library(
         ":channel",
         ":ir",
         ":op",
+        ":register",
         ":source_location",
         ":ternary",
         ":type",
@@ -1547,6 +1553,7 @@ cc_test(
         "bits_ops_test.cc",
     ],
     shard_count = 2,
+    tags = ["xls_benchmark"],
     deps = [
         ":bits",
         ":bits_ops",

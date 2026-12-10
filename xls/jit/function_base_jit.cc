@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/attributes.h"
 #include "absl/base/casts.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
@@ -533,9 +534,11 @@ Type* OutputType(const JitStoredValue& val) {
     return val.state_element()->type();
   }
   Node* node = val.node();
-  if (node->Is<RegisterWrite>() || node->Is<OutputPort>()) {
-    // Operand 0 is the data we write to the register/port
-    return node->operand(0)->GetType();
+  if (node->Is<RegisterWrite>()) {
+    return node->As<RegisterWrite>()->data()->GetType();
+  }
+  if (node->Is<OutputPort>()) {
+    return node->As<OutputPort>()->output_source()->GetType();
   }
   return node->GetType();
 }
@@ -1565,6 +1568,17 @@ absl::StatusOr<JittedFunctionBase> JittedFunctionBase::BuildFromAot(
       std::move(queue_indices));
 }
 
+namespace {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI int64_t
+CallJittedFunction(JitFunctionType fn, const uint8_t* const* inputs,
+                   uint8_t* const* outputs, void* temp_buffer,
+                   InterpreterEvents* events, InstanceContext* instance_context,
+                   JitRuntime* jit_runtime, int64_t continuation_point) {
+  return fn(inputs, outputs, temp_buffer, events, instance_context, jit_runtime,
+            continuation_point);
+}
+}  // namespace
+
 int64_t JittedFunctionBase::RunJittedFunction(
     const JitArgumentSet& inputs, JitArgumentSet& outputs,
     JitTempBuffer& temp_buffer, InterpreterEvents* events,
@@ -1575,9 +1589,10 @@ int64_t JittedFunctionBase::RunJittedFunction(
   CHECK(outputs.is_outputs());
   CHECK_EQ(outputs.source(), this);
   CHECK_EQ(temp_buffer.source(), this);
-  return function_(inputs.get_base_pointer(), outputs.get_base_pointer(),
-                   temp_buffer.get_base_pointer(), events, instance_context,
-                   jit_runtime, continuation_point);
+  return CallJittedFunction(function_, inputs.get_base_pointer(),
+                            outputs.get_base_pointer(),
+                            temp_buffer.get_base_pointer(), events,
+                            instance_context, jit_runtime, continuation_point);
 }
 
 namespace {
@@ -1650,8 +1665,8 @@ int64_t JittedFunctionBase::RunUnalignedJittedFunction(
       return result;
     }
   }
-  return function_(inputs, outputs, temp_buffer, events, instance_context,
-                   jit_runtime, continuation);
+  return CallJittedFunction(function_, inputs, outputs, temp_buffer, events,
+                            instance_context, jit_runtime, continuation);
 }
 
 template int64_t
@@ -1672,9 +1687,9 @@ std::optional<int64_t> JittedFunctionBase::RunPackedJittedFunction(
     JitRuntime* jit_runtime, int64_t continuation_point) const {
   // Packed Jit makes no alignment assumptions, so nothing to check.
   if (packed_function_) {
-    return (*packed_function_)(inputs, outputs, temp_buffer, events,
-                               instance_context, jit_runtime,
-                               continuation_point);
+    return CallJittedFunction(*packed_function_, inputs, outputs, temp_buffer,
+                              events, instance_context, jit_runtime,
+                              continuation_point);
   }
   return std::nullopt;
 }

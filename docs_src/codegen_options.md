@@ -14,10 +14,10 @@ SystemVerilog.
 -   `--top` specifies the top function or proc to codegen.
 -   `--codegen_options_proto=...` specifies the filename of a protobuf
     containing the arguments to supply codegen other than the scheduling
-    arguments. Details can be found in codegen_flags.cc
+    arguments. Details can be found in `codegen_flags.cc` and `common_flags.cc`.
 -   `--scheduling_options_proto=...` specifies the filename of a protobuf
     containing the scheduling arguments. Details can be found in
-    scheduling_options_flags.cc
+    `scheduling_options_flags.cc` and `common_flags.cc`.
 
 # Output locations
 
@@ -242,17 +242,14 @@ control the scheduler.
         development to quickly approximate the cycle accurate behavior of the
         pipeline.
 
-    -   `min_cut`: Approximates the minimum number of registers using a min-cut
-        based algorithm. Does not respect io_constraints.
-
     -   `random`: Internal testing algorithm that selects stages randomly. Does
         respect the same io constraints that `asap` does.
 
 -   `--find_bounds_strategy` controls what scheduler algorithm is used to
     determine feasible boundary conditions for scheduling, such as minimum clock
-    period or minimum worst case throughput. By default it will use the same
-    scheduler as `--scheduling_strategy` but in many cases `asap` will provide
-    faster results without any loss of accuracy.
+    period or minimum worst case throughput. Defaults to `asap`, which is much
+    faster than `sdc` for bounds search; specify `sdc` to use the SDC scheduler
+    instead.
 
 # Feedback-driven Optimization (FDO) Options
 

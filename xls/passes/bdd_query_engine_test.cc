@@ -15,6 +15,7 @@
 #include "xls/passes/bdd_query_engine.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -22,7 +23,9 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/btree_map.h"
 #include "xls/common/status/matchers.h"
+#include "xls/data_structures/leaf_type_tree.h"
 #include "xls/ir/bits.h"
 #include "xls/ir/format_preference.h"
 #include "xls/ir/function.h"
@@ -31,8 +34,12 @@
 #include "xls/ir/interval_set.h"
 #include "xls/ir/ir_matcher.h"
 #include "xls/ir/ir_test_base.h"
+#include "xls/ir/node.h"
+#include "xls/ir/nodes.h"
 #include "xls/ir/op.h"
 #include "xls/ir/package.h"
+#include "xls/ir/ternary.h"
+#include "xls/passes/predicate_state.h"
 #include "xls/passes/query_engine.h"
 #include "xls/solvers/prover_matchers.h"
 #include "xls/solvers/solver.h"
@@ -269,13 +276,13 @@ TEST_F(BddQueryEngineTest, ForceNodeToBeModeledAsVariable) {
 
   XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
   BddQueryEngine query_engine(
-      /*path_limit=*/0, [](const Node* n) { return n->op() != Op::kOr; });
+      /*complexity_limit=*/0, [](const Node* n) { return n->op() != Op::kOr; });
   XLS_ASSERT_OK(query_engine.Populate(f).status());
   EXPECT_FALSE(KnownEquals(query_engine, andop.node(), my_one.node()));
   EXPECT_TRUE(KnownEquals(query_engine, andop.node(), my_zero.node()));
   EXPECT_FALSE(KnownEquals(query_engine, orop.node(), my_one.node()));
   EXPECT_FALSE(KnownEquals(query_engine, orop.node(), my_zero.node()));
-  BddQueryEngine query_engine_empty_op_set(/*path_limit=*/0);
+  BddQueryEngine query_engine_empty_op_set(/*complexity_limit=*/0);
   XLS_ASSERT_OK(query_engine_empty_op_set.Populate(f).status());
   EXPECT_FALSE(
       KnownEquals(query_engine_empty_op_set, andop.node(), my_one.node()));
@@ -303,7 +310,7 @@ TEST_F(BddQueryEngineTest, BitValuesImplyNodeValuePredicateAlwaysFalse) {
   EXPECT_FALSE(result.has_value());
 }
 
-TEST_F(BddQueryEngineTest, ImpliedNodeTernaryChecksPathLength) {
+TEST_F(BddQueryEngineTest, ImpliedNodeTernaryChecksComplexityLimit) {
   auto p = CreatePackage();
   // Function found with fuzzing and would OOM the process when BDD query engine
   // is called with specific arguments.
@@ -329,7 +336,7 @@ fn __sample__main(x0: bits[16], x1: bits[8], x2: bits[10], x3: bits[1]) -> (bits
 }
 )",
                                              p.get()));
-  BddQueryEngine query_engine(/*path_limit=*/1024);
+  BddQueryEngine query_engine(/*complexity_limit=*/1024);
   XLS_ASSERT_OK(query_engine.Populate(f).status());
   XLS_ASSERT_OK_AND_ASSIGN(Node * sel_node, f->GetNode("sel.78"));
   // NB The specific target is irrelevant.
@@ -341,9 +348,9 @@ fn __sample__main(x0: bits[16], x1: bits[8], x2: bits[10], x3: bits[1]) -> (bits
   for (int64_t i = 1; i < sel_node->BitCountOrDie(); ++i) {
     vals.push_back({TreeBitLocation(sel_node, i), false});
   }
-  // This will blow up the path depth.
+  // This will blow up the complexity.
   EXPECT_EQ(query_engine.ImpliedNodeTernary(vals, target), std::nullopt)
-      << "Expected failure to find result due to path-size explosion.";
+      << "Expected failure to find result due to complexity explosion.";
 }
 TEST_F(BddQueryEngineTest, SpecializeGivenIntervalsHandlesSaturation) {
   // Found via fuzzing. When told to specialize on an interval set, if one
@@ -414,6 +421,242 @@ TEST_F(BddQueryEngineTest, DetectKeepLsbsLeavesHighBitsZero) {
   EXPECT_THAT(query_engine.ExactlyOneBitTrue(lz_one_hot), true);
   EXPECT_THAT(query_engine.KnownLeadingZeros(res.node()),
               testing::Optional(60));
+}
+
+TEST_F(BddQueryEngineTest, NestedSpecializeGiven) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(1));
+  BValue y = fb.Param("y", p->GetBitsType(1));
+  BValue both = fb.And(x, y);
+  BValue not_both = fb.Not(both);
+  BValue a = fb.Param("a", p->GetBitsType(4));
+  BValue b = fb.Param("b", p->GetBitsType(4));
+  BValue sum = fb.Add(a, b);
+  BValue sel = fb.Select(x, {fb.Literal(UBits(0, 1)), y});
+  fb.Tuple({both, not_both, sum, sel});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  BddQueryEngine query_engine;
+  XLS_ASSERT_OK(query_engine.Populate(f).status());
+
+  auto bit_one = [&](Node* n) {
+    return ValueKnowledge{
+        .ternary = TernaryTree::CreateSingleElementTree(
+            n->GetType(), TernaryVector{TernaryValue::kKnownOne})};
+  };
+  auto precise_u4 = [&](Node* n, uint64_t val) {
+    return ValueKnowledge{
+        .intervals = IntervalSetTree::CreateSingleElementTree(
+            n->GetType(), IntervalSet::Precise(UBits(val, 4)))};
+  };
+
+  // Nested SpecializeGiven with ternary givens: outer assumes x == 1, inner
+  // assumes y == 1. Both assumptions should hold in the nested engine without
+  // mutating the outer engine.
+  std::unique_ptr<QueryEngine> s1 =
+      query_engine.SpecializeGiven({{x.node(), bit_one(x.node())}});
+  EXPECT_TRUE(s1->IsAllOnes(x.node()));
+  EXPECT_FALSE(s1->IsAllOnes(y.node()));
+  EXPECT_FALSE(s1->IsAllOnes(both.node()));
+  EXPECT_FALSE(s1->IsAllZeros(not_both.node()));
+
+  std::unique_ptr<QueryEngine> s2 =
+      s1->SpecializeGiven({{y.node(), bit_one(y.node())}});
+  EXPECT_TRUE(s2->IsAllOnes(x.node()));
+  EXPECT_TRUE(s2->IsAllOnes(y.node()));
+  EXPECT_TRUE(s2->IsAllOnes(both.node()));
+  EXPECT_TRUE(s2->IsAllZeros(not_both.node()));
+  // Outer specialized engine must remain unaffected.
+  EXPECT_FALSE(s1->IsAllOnes(y.node()));
+  EXPECT_FALSE(s1->IsAllOnes(both.node()));
+
+  // Nested SpecializeGiven with interval givens: outer assumes a == 3, inner
+  // assumes b == 4, so a + b == 7.
+  std::unique_ptr<QueryEngine> i1 =
+      query_engine.SpecializeGiven({{a.node(), precise_u4(a.node(), 3)}});
+  EXPECT_EQ(i1->KnownValueAsBits(sum.node()), std::nullopt);
+  std::unique_ptr<QueryEngine> i2 =
+      i1->SpecializeGiven({{b.node(), precise_u4(b.node(), 4)}});
+  EXPECT_EQ(i2->KnownValueAsBits(a.node()), UBits(3, 4));
+  EXPECT_EQ(i2->KnownValueAsBits(b.node()), UBits(4, 4));
+  EXPECT_EQ(i2->KnownValueAsBits(sum.node()), UBits(7, 4));
+
+  // Combining SpecializeGivenPredicate and SpecializeGiven in both orders.
+  PredicateState arm1(sel.node()->As<Select>(), /*arm_index=*/1);
+  std::unique_ptr<QueryEngine> pred_then_given =
+      query_engine.SpecializeGivenPredicate({arm1})->SpecializeGiven(
+          {{y.node(), bit_one(y.node())}});
+  EXPECT_TRUE(pred_then_given->IsAllOnes(x.node()));
+  EXPECT_TRUE(pred_then_given->IsAllOnes(y.node()));
+  EXPECT_TRUE(pred_then_given->IsAllOnes(both.node()));
+
+  std::unique_ptr<QueryEngine> given_then_pred =
+      query_engine.SpecializeGiven({{y.node(), bit_one(y.node())}})
+          ->SpecializeGivenPredicate({arm1});
+  EXPECT_TRUE(given_then_pred->IsAllOnes(x.node()));
+  EXPECT_TRUE(given_then_pred->IsAllOnes(y.node()));
+  EXPECT_TRUE(given_then_pred->IsAllOnes(both.node()));
+
+  // Contradictory nested givens (both via conflicting bits and via an empty
+  // interval set) produce an unsatisfiable assumption, and further nesting
+  // stays unsatisfiable.
+  std::unique_ptr<QueryEngine> conflicting_bits = s1->SpecializeGiven(
+      {{x.node(),
+        ValueKnowledge{
+            .ternary = TernaryTree::CreateSingleElementTree(
+                x.GetType(), TernaryVector{TernaryValue::kKnownZero})}}});
+  EXPECT_TRUE(conflicting_bits->IsAllZeros(y.node()));
+  EXPECT_TRUE(conflicting_bits->IsAllOnes(y.node()));
+
+  std::unique_ptr<QueryEngine> empty_interval = s1->SpecializeGiven(
+      {{a.node(),
+        ValueKnowledge{.intervals = IntervalSetTree::CreateSingleElementTree(
+                           a.GetType(), IntervalSet(4))}}});
+  EXPECT_TRUE(empty_interval->IsAllZeros(y.node()));
+  EXPECT_TRUE(empty_interval->IsAllOnes(y.node()));
+  std::unique_ptr<QueryEngine> after_empty =
+      empty_interval->SpecializeGiven({{y.node(), bit_one(y.node())}});
+  EXPECT_TRUE(after_empty->IsAllZeros(y.node()));
+  EXPECT_TRUE(after_empty->IsAllOnes(y.node()));
+}
+
+TEST_F(BddQueryEngineTest, NestedSpecializeGivenRespectsComplexityLimit) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(1));
+  BValue y = fb.Param("y", p->GetBitsType(1));
+  BValue z = fb.Param("z", p->GetBitsType(1));
+  BValue w = fb.Param("w", p->GetBitsType(1));
+  BValue extra = fb.Param("extra", p->GetBitsType(1));
+  // e1 = x ^ y (complexity 4), e2 = z ^ w (complexity 4); e1 & e2 has
+  // complexity 10 > 8.
+  BValue e1 = fb.Xor(x, y);
+  BValue e2 = fb.Xor(z, w);
+  fb.Tuple({e1, e2, extra});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  BddQueryEngine query_engine(/*complexity_limit=*/8);
+  XLS_ASSERT_OK(query_engine.Populate(f).status());
+
+  auto bit_one = [&](Node* n) {
+    return ValueKnowledge{
+        .ternary = TernaryTree::CreateSingleElementTree(
+            n->GetType(), TernaryVector{TernaryValue::kKnownOne})};
+  };
+
+  std::unique_ptr<QueryEngine> s1 =
+      query_engine.SpecializeGiven({{e1.node(), bit_one(e1.node())}});
+  EXPECT_TRUE(s1->IsAllOnes(e1.node()));
+
+  // Conjoining e2 into e1 exceeds complexity_limit=8, so e2 is skipped while
+  // the smaller given `extra == 1` is still conjoined.
+  std::unique_ptr<QueryEngine> s2 = s1->SpecializeGiven(
+      {{e2.node(), bit_one(e2.node())}, {extra.node(), bit_one(extra.node())}});
+  EXPECT_TRUE(s2->IsAllOnes(e1.node()));
+  EXPECT_FALSE(s2->IsAllOnes(e2.node()));
+  EXPECT_TRUE(s2->IsAllOnes(extra.node()));
+}
+
+// Shared 1-bit test graph for `ImpliedNodeValue` / `ImpliedNodeTernary` queries
+// on base and specialized `BddQueryEngine`s:
+//   - `a_` (and unconstrained 1-bit param `b`): unconstrained 1-bit inputs
+//   - `one_lit_`, `zero_lit_`: constant 1-bit literals (tautology /
+//   known-false)
+//   - `pair_val_`: `concat(a_, b)` (bit 0 is `b`, bit 1 is `a_`)
+//   - `implies_a_`: `or(a_, b)` (implied to `1` whenever `a_ == 1`)
+//   - `not_a_`: `not(a_)` (contradicts `a_ == 1`)
+class BddQueryEngineImpliedQueryTest : public BddQueryEngineTest {
+ protected:
+  void SetUp() override {
+    p_ = CreatePackage();
+    FunctionBuilder fb(TestName(), p_.get());
+    BValue a = fb.Param("a", p_->GetBitsType(1));
+    BValue b = fb.Param("b", p_->GetBitsType(1));
+    BValue one_lit = fb.Literal(UBits(1, 1));
+    BValue zero_lit = fb.Literal(UBits(0, 1));
+    BValue pair_val = fb.Concat({a, b});
+    BValue implies_a = fb.Or(a, b);
+    BValue not_a = fb.Not(a);
+    XLS_ASSERT_OK_AND_ASSIGN(
+        Function * f, fb.BuildWithReturnValue(fb.Tuple(
+                          {pair_val, implies_a, not_a, one_lit, zero_lit})));
+    a_ = a.node();
+    one_lit_ = one_lit.node();
+    zero_lit_ = zero_lit.node();
+    pair_val_ = pair_val.node();
+    implies_a_ = implies_a.node();
+    not_a_ = not_a.node();
+    XLS_ASSERT_OK(qe_.Populate(f).status());
+  }
+
+  // Returns a `QueryEngine` specialized from `qe_` by assuming each 1-bit node
+  // in `nodes` is `kKnownOne`.
+  std::unique_ptr<QueryEngine> SpecializeKnownOne(
+      std::initializer_list<Node*> nodes) {
+    absl::btree_map<Node*, ValueKnowledge, Node::NodeIdLessThan> givens;
+    for (Node* node : nodes) {
+      givens[node].ternary = TernaryTree::CreateSingleElementTree(
+          node->GetType(), TernaryVector{TernaryValue::kKnownOne});
+    }
+    return qe_.SpecializeGiven(givens);
+  }
+
+  std::unique_ptr<VerifiedPackage> p_;
+  BddQueryEngine qe_;
+  Node* a_ = nullptr;
+  Node* one_lit_ = nullptr;
+  Node* zero_lit_ = nullptr;
+  Node* pair_val_ = nullptr;
+  Node* implies_a_ = nullptr;
+  Node* not_a_ = nullptr;
+};
+
+TEST_F(BddQueryEngineImpliedQueryTest, SpecializedEngineWithEmptyPredicates) {
+  std::unique_ptr<QueryEngine> spec = SpecializeKnownOne({a_});
+  EXPECT_THAT(spec->ImpliedNodeValue({}, implies_a_),
+              testing::Optional(UBits(1, 1)));
+  EXPECT_THAT(spec->ImpliedNodeTernary({}, pair_val_),
+              testing::Optional(TernaryVector{TernaryValue::kUnknown,
+                                              TernaryValue::kKnownOne}));
+}
+
+TEST_F(BddQueryEngineImpliedQueryTest,
+       SpecializedEngineWithContradictoryAssumption) {
+  std::unique_ptr<QueryEngine> unsat = SpecializeKnownOne({a_, not_a_});
+  EXPECT_EQ(unsat->ImpliedNodeValue({}, implies_a_), std::nullopt);
+  EXPECT_EQ(unsat->ImpliedNodeTernary({}, pair_val_), std::nullopt);
+}
+
+TEST_F(BddQueryEngineImpliedQueryTest, KnownFalsePredicateBitReturnsNullopt) {
+  EXPECT_EQ(qe_.ImpliedNodeValue({{TreeBitLocation(zero_lit_, 0), true},
+                                  {TreeBitLocation(a_, 0), true}},
+                                 implies_a_),
+            std::nullopt);
+  EXPECT_EQ(qe_.ImpliedNodeTernary({{TreeBitLocation(zero_lit_, 0), true},
+                                    {TreeBitLocation(a_, 0), true}},
+                                   pair_val_),
+            std::nullopt);
+}
+
+TEST_F(BddQueryEngineImpliedQueryTest, TautologyPredicateBitIsSkipped) {
+  EXPECT_THAT(qe_.ImpliedNodeValue({{TreeBitLocation(one_lit_, 0), true},
+                                    {TreeBitLocation(a_, 0), true}},
+                                   implies_a_),
+              testing::Optional(UBits(1, 1)));
+  EXPECT_THAT(qe_.ImpliedNodeTernary({{TreeBitLocation(one_lit_, 0), true},
+                                      {TreeBitLocation(a_, 0), true}},
+                                     pair_val_),
+              testing::Optional(TernaryVector{TernaryValue::kUnknown,
+                                              TernaryValue::kKnownOne}));
+  EXPECT_EQ(
+      qe_.ImpliedNodeValue({{TreeBitLocation(one_lit_, 0), true}}, implies_a_),
+      std::nullopt);
+
+  std::unique_ptr<QueryEngine> spec = SpecializeKnownOne({a_});
+  EXPECT_THAT(spec->ImpliedNodeValue({{TreeBitLocation(one_lit_, 0), true}},
+                                     implies_a_),
+              testing::Optional(UBits(1, 1)));
 }
 
 }  // namespace

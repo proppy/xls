@@ -32,6 +32,7 @@
 namespace xls {
 
 class Package;
+class ScheduleGraph;
 class SchedulingOptions;
 class Proc;
 class Next;
@@ -137,6 +138,47 @@ absl::Status CheckAmbiguousArcWorstCaseThroughput(
 // InvalidArgumentError if any pattern is unused (to catch typos).
 absl::Status VerifyArcWorstCaseThroughputViability(
     const Package* package, const SchedulingOptions& options);
+
+// Returns true if both predicates are present and one is syntactically the
+// logical negation (`Op::kNot`) of the other.
+bool ArePredicatesSyntacticallyNegated(std::optional<Node*> a,
+                                       std::optional<Node*> b);
+
+// Collects all immediate `(send, recv)` pairs required by a
+// `SendThenRecvConstraint` on `graph`, stopping backward traversal from each
+// `Receive` at any intervening `Send` or `Receive`.
+std::vector<std::pair<Node*, Node*>> CollectSendThenRecvPairs(
+    const ScheduleGraph& graph);
+
+struct SameChannelPair {
+  Node* predecessor;
+  Node* successor;
+  bool arbitrary_static_order;
+};
+
+// Collects all `(predecessor, successor)` channel-operation pairs required by
+// a `SameChannelConstraint` on `graph`, using arbitrary static topological
+// order for `kArbitraryStaticOrder` channels and dominator-reduced IR
+// dependencies for all other channels.
+absl::StatusOr<std::vector<SameChannelPair>> CollectSameChannelPairs(
+    const ScheduleGraph& graph);
+
+// A state feedback arc with its resolved effective throughput limit.
+struct ResolvedBackedge {
+  StateRead* state_read;
+  Next* next_value;
+  int64_t throughput_limit;
+};
+
+// Validates `arc_worst_case_throughput` and resolves effective throughput
+// limits for all backedges in `graph`, returning only backedges with an active
+// throughput limit.
+absl::StatusOr<std::vector<ResolvedBackedge>> CollectResolvedBackedges(
+    const ScheduleGraph& graph,
+    const absl::flat_hash_map<std::pair<std::string, std::string>, int64_t>&
+        arc_worst_case_throughput,
+    std::optional<int64_t> default_arc_worst_case_throughput,
+    std::optional<int64_t> initiation_interval);
 
 }  // namespace xls
 

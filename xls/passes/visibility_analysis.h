@@ -161,6 +161,10 @@ class VisibilityAnnotator;
 // Cached visibility expression and lazily populated contracted DAG for a node.
 struct NodeVisibility {
   BddNodeIndex visibility = BinaryDecisionDiagram::kInfeasible;
+  // True if computing this visibility (or any reachable user's visibility)
+  // exceeded the BDD complexity limit and fell back to a conservative
+  // approximation.
+  bool saturated = false;
   // Edges that impact the visibility of the node and define the contracted DAG.
   mutable std::vector<OperandVisibilityAnalysis::OperandNode> edges;
   // Reverse topological order of nodes in the contracted DAG. These are all
@@ -168,8 +172,8 @@ struct NodeVisibility {
   mutable std::vector<ContractedDagNode> contracted_nodes;
 
   bool operator==(const NodeVisibility& other) const {
-    return visibility == other.visibility && edges == other.edges &&
-           contracted_nodes == other.contracted_nodes;
+    return visibility == other.visibility && saturated == other.saturated &&
+           edges == other.edges && contracted_nodes == other.contracted_nodes;
   }
 };
 
@@ -292,7 +296,7 @@ class VisibilityAnalysis : public LazyNodeData<NodeVisibility> {
       absl::Span<bool> is_excluded_edge) const;
 
   // Returns an expression for whether `node` is visible through any of its
-  // users and whether the expression saturated the BDD path limit.
+  // users and whether the expression saturated the BDD complexity limit.
   SaturatingVisibility ComputeAnyUsesNode(
       Node* node, absl::Span<const NodeVisibility* const> user_infos) const;
 

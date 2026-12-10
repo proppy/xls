@@ -26,7 +26,6 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/casts.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
@@ -210,34 +209,20 @@ BddQueryEngine::AssumingQueryEngine::GetTernary(Node* node) const {
 std::unique_ptr<QueryEngine>
 BddQueryEngine::AssumingQueryEngine::SpecializeGivenPredicate(
     const absl::btree_set<PredicateState>& state) const {
-  std::unique_ptr<AssumingQueryEngine> specialized(
-      absl::down_cast<AssumingQueryEngine*>(
-          query_engine_->SpecializeGivenPredicate(state).release()));
-  specialized->assumption_ =
-      query_engine_->bdd().And(assumption_, specialized->assumption_);
-  return specialized;
+  return SpecializeGiven(PredicateStatesToGivens(state));
 }
 
 std::unique_ptr<QueryEngine>
 BddQueryEngine::AssumingQueryEngine::SpecializeGiven(
     const absl::btree_map<Node*, ValueKnowledge, Node::NodeIdLessThan>& givens)
     const {
-  std::unique_ptr<AssumingQueryEngine> result;
-  if (query_engine_storage_ != nullptr) {
-    result = std::make_unique<AssumingQueryEngine>(query_engine_storage_,
-                                                   assumption_);
-  } else {
-    result = std::make_unique<AssumingQueryEngine>(query_engine_, assumption_);
-  }
   BddNodeIndex new_assumption =
-      query_engine_->bdd().And(assumption_, result->assumption_);
-  if (query_engine_->ExceedsPathLimit(result->assumption_)) {
-    // Restore the original assumption, with no updates.
-    result->assumption_ = assumption_;
-  } else {
-    result->assumption_ = new_assumption;
+      query_engine_->ConjoinGivens(assumption_, givens);
+  if (query_engine_storage_ != nullptr) {
+    return std::make_unique<AssumingQueryEngine>(query_engine_storage_,
+                                                 new_assumption);
   }
-  return result;
+  return std::make_unique<AssumingQueryEngine>(query_engine_, new_assumption);
 }
 
 LeafTypeTree<IntervalSet> BddQueryEngine::AssumingQueryEngine::GetIntervals(
@@ -404,10 +389,10 @@ BddTree BddQueryEngine::ComputeInfo(
       [&](Type* leaf_type, BddVector& bdd_vector,
           absl::Span<const int64_t> tree_index) -> absl::Status {
         for (auto [bit_index, bdd_node] : iter::enumerate(bdd_vector)) {
-          // Associate a new BDD variable with each bit that exceeded the path
-          // limit, so we can continue reasoning while acknowledging that we no
-          // longer model this bit's value.
-          if (ExceedsPathLimit(bdd_node)) {
+          // Associate a new BDD variable with each bit that exceeded the
+          // complexity limit, so we can continue reasoning while acknowledging
+          // that we no longer model this bit's value.
+          if (ExceedsComplexityLimit(bdd_node)) {
             bdd_node =
                 GetVariableFor(TreeBitLocation(node, bit_index, tree_index));
             new_variables++;
@@ -417,7 +402,8 @@ BddTree BddQueryEngine::ComputeInfo(
       }));
   if (new_variables > 0) {
     VLOG(3) << absl::StreamFormat(
-        "  introduced %d new variables due to path limit.", new_variables);
+        "  introduced %d new variables due to complexity limit.",
+        new_variables);
   }
   return result;
 }
@@ -426,10 +412,10 @@ absl::Status BddQueryEngine::MergeWithGiven(BddVector& info,
                                             const BddVector& given) const {
   XLS_RET_CHECK_EQ(info.size(), given.size());
   for (auto [bit, given_bit] : iter::zip(info, given)) {
-    if (std::holds_alternative<TooManyPaths>(given_bit)) {
+    if (std::holds_alternative<BddSaturated>(given_bit)) {
       continue;
     }
-    if (ExceedsPathLimit(bit) ||
+    if (ExceedsComplexityLimit(bit) ||
         std::get<BddNodeIndex>(given_bit) == bdd_->zero() ||
         std::get<BddNodeIndex>(given_bit) == bdd_->one()) {
       bit = given_bit;
@@ -438,8 +424,9 @@ absl::Status BddQueryEngine::MergeWithGiven(BddVector& info,
   return absl::OkStatus();
 }
 
-std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGivenPredicate(
-    const absl::btree_set<PredicateState>& state) const {
+absl::btree_map<Node*, ValueKnowledge, Node::NodeIdLessThan>
+BddQueryEngine::PredicateStatesToGivens(
+    const absl::btree_set<PredicateState>& state) {
   absl::btree_map<Node*, ValueKnowledge, Node::NodeIdLessThan> givens;
   for (const PredicateState& ps : state) {
     if (ps.IsBasePredicate()) {
@@ -586,12 +573,21 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGivenPredicate(
       }
     }
   }
-  return SpecializeGiven(givens);
+  return givens;
 }
 
-std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
+std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGivenPredicate(
+    const absl::btree_set<PredicateState>& state) const {
+  return SpecializeGiven(PredicateStatesToGivens(state));
+}
+
+BddNodeIndex BddQueryEngine::ConjoinGivens(
+    BddNodeIndex base_assumption,
     const absl::btree_map<Node*, ValueKnowledge, Node::NodeIdLessThan>& givens)
     const {
+  if (base_assumption == bdd().zero()) {
+    return bdd().zero();
+  }
   std::vector<BddNodeIndex> assumptions;
 
   for (const auto& [node, value_knowledge] : givens) {
@@ -604,7 +600,7 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
           [&](Type*, TernarySpan ternary,
               absl::Span<const int64_t> tree_index) -> absl::Status {
             // Iterate from high to low bits; that way, if we prune some due to
-            // exceeding the path limit, we will preferentially retain
+            // exceeding the complexity limit, we will preferentially retain
             // high-order bit information.
             for (int64_t bit_index = ternary.size() - 1; bit_index >= 0;
                  --bit_index) {
@@ -632,7 +628,7 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
                            return intervals.IsEmpty();
                          })) {
         // One of the interval sets is empty, so this is impossible to satisfy.
-        return std::make_unique<AssumingQueryEngine>(this, bdd().zero());
+        return bdd().zero();
       }
       CHECK_OK(leaf_type_tree::ForEachIndex(
           value_knowledge.intervals->AsView(),
@@ -656,12 +652,12 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
                   precise_value.has_value()) {
                 SaturatingBddNodeIndex is_value = evaluator_->Equals(
                     bits, evaluator_->BitsToVector(*precise_value));
-                if (HasTooManyPaths(is_value)) {
-                  VLOG(3) << "SpecializeGiven exceeded path limit of "
-                          << path_limit_ << " on: " << node->GetName() << " in "
-                          << interval.ToString() << " (precise)";
-                  // Since one of our checks has too many paths, the result will
-                  // also have too many paths - so it will never have any
+                if (IsBddSaturated(is_value)) {
+                  VLOG(3) << "SpecializeGiven exceeded complexity limit of "
+                          << complexity_limit_ << " on: " << node->GetName()
+                          << " in " << interval.ToString() << " (precise)";
+                  // Since one of our checks exceeds the complexity limit, the
+                  // result will also exceed it - so it will never have any
                   // effect.
                   return absl::OkStatus();
                 }
@@ -673,12 +669,12 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
               if (!interval.LowerBound().IsZero()) {
                 lower_bound = evaluator_->UGreaterThanOrEqual(
                     bits, evaluator_->BitsToVector(interval.LowerBound()));
-                if (HasTooManyPaths(*lower_bound)) {
-                  VLOG(3) << "SpecializeGiven exceeded path limit of "
-                          << path_limit_ << " on: " << node->GetName() << " in "
-                          << interval.ToString() << " (lower bound)";
-                  // Since one of our checks has too many paths, the result will
-                  // also have too many paths - so it will never have any
+                if (IsBddSaturated(*lower_bound)) {
+                  VLOG(3) << "SpecializeGiven exceeded complexity limit of "
+                          << complexity_limit_ << " on: " << node->GetName()
+                          << " in " << interval.ToString() << " (lower bound)";
+                  // Since one of our checks exceeds the complexity limit, the
+                  // result will also exceed it - so it will never have any
                   // effect.
                   return absl::OkStatus();
                 }
@@ -688,12 +684,12 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
               if (!interval.UpperBound().IsAllOnes()) {
                 upper_bound = evaluator_->ULessThanOrEqual(
                     bits, evaluator_->BitsToVector(interval.UpperBound()));
-                if (HasTooManyPaths(*upper_bound)) {
-                  VLOG(3) << "SpecializeGiven exceeded path limit of "
-                          << path_limit_ << " on: " << node->GetName() << " in "
-                          << interval.ToString() << " (upper bound)";
-                  // Since one of our checks has too many paths, the result will
-                  // also have too many paths - so it will never have any
+                if (IsBddSaturated(*upper_bound)) {
+                  VLOG(3) << "SpecializeGiven exceeded complexity limit of "
+                          << complexity_limit_ << " on: " << node->GetName()
+                          << " in " << interval.ToString() << " (upper bound)";
+                  // Since one of our checks exceeds the complexity limit, the
+                  // result will also exceed it - so it will never have any
                   // effect.
                   return absl::OkStatus();
                 }
@@ -705,12 +701,12 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
               SaturatingBddNodeIndex in_interval;
               if (lower_bound.has_value() && upper_bound.has_value()) {
                 in_interval = evaluator_->And(*lower_bound, *upper_bound);
-                if (HasTooManyPaths(in_interval)) {
-                  VLOG(3) << "SpecializeGiven exceeded path limit of "
-                          << path_limit_ << " on: " << node->GetName() << " in "
-                          << interval.ToString() << " (joint)";
-                  // Since one of our checks has too many paths, the result will
-                  // also have too many paths - so it will never have any
+                if (IsBddSaturated(in_interval)) {
+                  VLOG(3) << "SpecializeGiven exceeded complexity limit of "
+                          << complexity_limit_ << " on: " << node->GetName()
+                          << " in " << interval.ToString() << " (joint)";
+                  // Since one of our checks exceeds the complexity limit, the
+                  // result will also exceed it - so it will never have any
                   // effect.
                   return absl::OkStatus();
                 }
@@ -723,10 +719,10 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
             }
             SaturatingBddNodeIndex in_intervals =
                 evaluator_->OrReduce(in_interval_checks).front();
-            if (HasTooManyPaths(in_intervals)) {
-              VLOG(3) << "SpecializeGiven exceeded path limit of "
-                      << path_limit_ << " on: " << node->GetName() << " in "
-                      << intervals.ToString();
+            if (IsBddSaturated(in_intervals)) {
+              VLOG(3) << "SpecializeGiven exceeded complexity limit of "
+                      << complexity_limit_ << " on: " << node->GetName()
+                      << " in " << intervals.ToString();
               return absl::OkStatus();
             }
             assumptions.push_back(ToBddNode(in_intervals));
@@ -737,19 +733,30 @@ std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
   }
 
   bool already_exceeded_limit = false;
-  BddNodeIndex assumed = bdd().one();
+  BddNodeIndex assumed = base_assumption;
   for (const BddNodeIndex& assumption : assumptions) {
     BddNodeIndex new_assumed = bdd().And(assumed, assumption);
-    if (ExceedsPathLimit(new_assumed)) {
+    if (ExceedsComplexityLimit(new_assumed)) {
       if (!already_exceeded_limit) {
-        VLOG(3) << "SpecializeGiven exceeded path limit of " << path_limit_;
+        VLOG(3) << "SpecializeGiven exceeded complexity limit of "
+                << complexity_limit_;
         already_exceeded_limit = true;
       }
       continue;
     }
     assumed = new_assumed;
+    if (assumed == bdd().zero()) {
+      break;
+    }
   }
-  return std::make_unique<AssumingQueryEngine>(this, assumed);
+  return assumed;
+}
+
+std::unique_ptr<QueryEngine> BddQueryEngine::SpecializeGiven(
+    const absl::btree_map<Node*, ValueKnowledge, Node::NodeIdLessThan>& givens)
+    const {
+  return std::make_unique<AssumingQueryEngine>(
+      this, ConjoinGivens(bdd().one(), givens));
 }
 bool BddQueryEngine::AtMostOneTrue(
     absl::Span<TreeBitLocation const> bits) const {
@@ -819,8 +826,9 @@ bool BddQueryEngine::AtMostOneTrue(
       if (lhs == bdd().zero()) {
         continue;
       }
-      if (ExceedsPathLimit(lhs)) {
-        VLOG(3) << "AtMostOneTrue exceeded path limit of " << path_limit_;
+      if (ExceedsComplexityLimit(lhs)) {
+        VLOG(3) << "AtMostOneTrue exceeded complexity limit of "
+                << complexity_limit_;
         return false;
       }
     }
@@ -916,8 +924,9 @@ bool BddQueryEngine::AtLeastOneTrue(
   BddNodeIndex or_reduce = bdd_bits.front();
   for (const BddNodeIndex& bit : absl::MakeConstSpan(bdd_bits).subspan(1)) {
     SaturatingBddNodeIndex new_or_reduce = evaluator_->Or(or_reduce, bit);
-    if (HasTooManyPaths(new_or_reduce)) {
-      VLOG(3) << "AtLeastOneTrue exceeded path limit of " << path_limit_;
+    if (IsBddSaturated(new_or_reduce)) {
+      VLOG(3) << "AtLeastOneTrue exceeded complexity limit of "
+              << complexity_limit_;
       // We can still check if the remaining bits force the result to true.
       continue;
     }
@@ -965,6 +974,51 @@ std::optional<Bits> BddQueryEngine::ImpliedNodeValue(
                           /*assumption=*/std::nullopt);
 }
 
+std::optional<BddNodeIndex> BddQueryEngine::AndPredicates(
+    absl::Span<const std::pair<TreeBitLocation, bool>> predicate_bit_values,
+    std::optional<BddNodeIndex> assumption) const {
+  if (assumption.has_value() && *assumption == bdd().zero()) {
+    return bdd().zero();
+  }
+  if (predicate_bit_values.empty()) {
+    return assumption.value_or(bdd().one());
+  }
+
+  SaturatingBddNodeVector bdd_predicate_bits;
+  bdd_predicate_bits.reserve(predicate_bit_values.size());
+  for (const auto& [conjunction_bit_location, conjunction_value] :
+       predicate_bit_values) {
+    std::optional<BddNodeIndex> conjunction_bit =
+        GetBddNode(conjunction_bit_location);
+    if (!conjunction_bit.has_value()) {
+      // Skip this predicate; we don't recognize the node, so we can't see the
+      // effects of assuming it.
+      continue;
+    }
+    BddNodeIndex predicate_bit =
+        conjunction_value ? *conjunction_bit : bdd().Not(*conjunction_bit);
+    if (predicate_bit == bdd().zero()) {
+      return bdd().zero();
+    }
+    if (predicate_bit == bdd().one()) {
+      continue;
+    }
+    bdd_predicate_bits.push_back(predicate_bit);
+  }
+  if (bdd_predicate_bits.empty()) {
+    return assumption.value_or(bdd().one());
+  }
+  SaturatingBddNodeIndex bdd_predicate =
+      evaluator_->AndReduce(bdd_predicate_bits).front();
+  if (assumption.has_value()) {
+    bdd_predicate = evaluator_->And(bdd_predicate, *assumption);
+  }
+  if (IsBddSaturated(bdd_predicate)) {
+    return std::nullopt;
+  }
+  return ToBddNode(bdd_predicate);
+}
+
 std::optional<Bits> BddQueryEngine::ImpliedNodeValue(
     absl::Span<const std::pair<TreeBitLocation, bool>> predicate_bit_values,
     Node* node, std::optional<BddNodeIndex> assumption) const {
@@ -974,39 +1028,18 @@ std::optional<Bits> BddQueryEngine::ImpliedNodeValue(
   if (node->GetType()->GetFlatBitCount() == 0) {
     return Bits(0);
   }
-
-  // Create a Bdd node for the predicate_bit_values.
-  SaturatingBddNodeVector bdd_predicate_bits;
-  for (const auto& [conjuction_bit_location, conjunction_value] :
-       predicate_bit_values) {
-    std::optional<BddNodeIndex> conjuction_bit =
-        GetBddNode(conjuction_bit_location);
-    if (!conjuction_bit.has_value()) {
-      // Skip this predicate; we don't recognize the node, so we can't see the
-      // effects of assuming it.
-      continue;
-    }
-    bdd_predicate_bits.push_back(
-        conjunction_value ? *conjuction_bit : bdd().Not(*conjuction_bit));
-  }
-  SaturatingBddNodeIndex bdd_predicate =
-      evaluator_->AndReduce(bdd_predicate_bits).front();
-  if (assumption.has_value()) {
-    bdd_predicate = evaluator_->And(bdd_predicate, *assumption);
-  }
-  if (HasTooManyPaths(bdd_predicate)) {
+  std::optional<BddNodeIndex> bdd_predicate =
+      AndPredicates(predicate_bit_values, assumption);
+  if (!bdd_predicate.has_value()) {
     return std::nullopt;
   }
-  BddNodeIndex bdd_predicate_bit = ToBddNode(bdd_predicate);
-
-  // If the predicate evaluates to false, we can't determine
-  // what node value it implies. That is, !predicate || node_bit
-  // evaluates to true for both node_bit == 1 and == 0.
-  if (bdd_predicate_bit == bdd().zero()) {
+  if (*bdd_predicate == bdd().zero()) {
+    // If the predicate evaluates to false, we can't determine what node value
+    // it implies: `!predicate || node_bit` is vacuously true for both 0 and 1.
     return std::nullopt;
   }
 
-  // Check if bdd_predicate_bit implies anything about the node.
+  // Check if bdd_predicate implies anything about the node.
   CHECK(node->GetType()->IsBits());
   InlineBitmap bitmap(node->BitCountOrDie());
   for (int node_idx = 0; node_idx < node->BitCountOrDie(); ++node_idx) {
@@ -1015,7 +1048,7 @@ std::optional<Bits> BddQueryEngine::ImpliedNodeValue(
     if (!bit.has_value()) {
       return std::nullopt;
     }
-    std::optional<bool> bit_value = KnownValue(*bit, bdd_predicate_bit);
+    std::optional<bool> bit_value = KnownValue(*bit, *bdd_predicate);
     if (!bit_value.has_value()) {
       return std::nullopt;
     }
@@ -1037,41 +1070,14 @@ std::optional<TernaryVector> BddQueryEngine::ImpliedNodeTernary(
   if (!IsTracked(node) || !node->GetType()->IsBits()) {
     return std::nullopt;
   }
-
-  // Create a Bdd node for the predicate_bit_values.
-  SaturatingBddNodeVector bdd_predicate_bits;
-  for (const auto& [conjuction_bit_location, conjunction_value] :
-       predicate_bit_values) {
-    std::optional<BddNodeIndex> conjuction_bit =
-        GetBddNode(conjuction_bit_location);
-    if (!conjuction_bit.has_value()) {
-      // Skip this predicate; we don't recognize the node, so we can't see the
-      // effects of assuming it.
-      continue;
-    }
-    bdd_predicate_bits.push_back(
-        conjunction_value ? *conjuction_bit : bdd().Not(*conjuction_bit));
-    if (bdd_predicate_bits.back() == SaturatingBddNodeIndex(bdd().zero())) {
-      // If the predicate evaluates to false, we can't determine
-      // what node value it implies. That is, !predicate || node_bit
-      // evaluates to true for both node_bit == 1 and == 0.
-      return std::nullopt;
-    }
-  }
-  SaturatingBddNodeIndex bdd_predicate =
-      evaluator_->AndReduce(bdd_predicate_bits).front();
-  if (assumption.has_value()) {
-    bdd_predicate = evaluator_->And(bdd_predicate, *assumption);
-  }
-  if (HasTooManyPaths(bdd_predicate)) {
+  std::optional<BddNodeIndex> bdd_predicate =
+      AndPredicates(predicate_bit_values, assumption);
+  if (!bdd_predicate.has_value()) {
     return std::nullopt;
   }
-  BddNodeIndex bdd_predicate_bit = ToBddNode(bdd_predicate);
-
-  // If the predicate evaluates to false, we can't determine
-  // what node value it implies. That is, !predicate || node_bit
-  // evaluates to true for both node_bit == 1 and == 0.
-  if (bdd_predicate_bit == bdd().zero()) {
+  if (*bdd_predicate == bdd().zero()) {
+    // If the predicate evaluates to false, we can't determine what bit values
+    // it implies: `!predicate || node_bit` is vacuously true for both 0 and 1.
     return std::nullopt;
   }
 
@@ -1081,16 +1087,16 @@ std::optional<TernaryVector> BddQueryEngine::ImpliedNodeTernary(
     if (!bdd_node_bit.has_value()) {
       return TernaryValue::kUnknown;
     }
-    if (MutuallyExclusive(bdd_predicate_bit, *bdd_node_bit)) {
+    if (MutuallyExclusive(*bdd_predicate, *bdd_node_bit)) {
       return TernaryValue::kKnownZero;
     }
-    if (Implies(bdd_predicate_bit, *bdd_node_bit)) {
+    if (Implies(*bdd_predicate, *bdd_node_bit)) {
       return TernaryValue::kKnownOne;
     }
     return TernaryValue::kUnknown;
   };
 
-  // Check if bdd_predicate_bit implies anything about the node.
+  // Check if bdd_predicate implies anything about the node.
   CHECK(node->GetType()->IsBits());
   TernaryVector ternary(node->BitCountOrDie(), TernaryValue::kUnknown);
   for (int node_idx = 0; node_idx < node->BitCountOrDie(); ++node_idx) {
@@ -1130,7 +1136,7 @@ bool BddQueryEngine::KnownEquals(const TreeBitLocation& a,
   }
 
   SaturatingBddNodeIndex equal = evaluator_->Xnor(*a_bdd, *b_bdd);
-  if (HasTooManyPaths(equal)) {
+  if (IsBddSaturated(equal)) {
     return false;
   }
   return Implies(*assumption, ToBddNode(equal));
@@ -1164,7 +1170,7 @@ bool BddQueryEngine::KnownNotEquals(
   }
 
   SaturatingBddNodeIndex not_equal = evaluator_->Xor(*a_bdd, *b_bdd);
-  if (HasTooManyPaths(not_equal)) {
+  if (IsBddSaturated(not_equal)) {
     return false;
   }
   return Implies(*assumption, ToBddNode(not_equal));
@@ -1238,7 +1244,7 @@ std::optional<Value> BddQueryEngine::KnownValue(
   // Scan to see if we can exit before constructing the full Value tree.
   for (const SaturatingBddNodeVector& leaf : info->elements()) {
     for (const SaturatingBddNodeIndex& bit : leaf) {
-      if (std::holds_alternative<TooManyPaths>(bit)) {
+      if (std::holds_alternative<BddSaturated>(bit)) {
         return std::nullopt;
       }
       if (!KnownValue(ToBddNode(bit), assumption).has_value()) {
@@ -1288,7 +1294,7 @@ bool BddQueryEngine::IsAllZeros(Node* n,
 
   for (const SaturatingBddNodeVector& leaf : info->elements()) {
     for (const SaturatingBddNodeIndex& bit : leaf) {
-      if (std::holds_alternative<TooManyPaths>(bit)) {
+      if (std::holds_alternative<BddSaturated>(bit)) {
         return false;
       }
       BddNodeIndex bdd_node = ToBddNode(bit);
@@ -1319,7 +1325,7 @@ bool BddQueryEngine::IsAllOnes(Node* n,
 
   for (const SaturatingBddNodeVector& leaf : info->elements()) {
     for (const SaturatingBddNodeIndex& bit : leaf) {
-      if (std::holds_alternative<TooManyPaths>(bit)) {
+      if (std::holds_alternative<BddSaturated>(bit)) {
         return false;
       }
       BddNodeIndex bdd_node = ToBddNode(bit);
@@ -1349,7 +1355,7 @@ bool BddQueryEngine::IsFullyKnown(
 
   for (const SaturatingBddNodeVector& leaf : info->elements()) {
     for (const SaturatingBddNodeIndex& bit : leaf) {
-      if (std::holds_alternative<TooManyPaths>(bit)) {
+      if (std::holds_alternative<BddSaturated>(bit)) {
         return false;
       }
       BddNodeIndex bdd_node = ToBddNode(bit);
@@ -1474,7 +1480,7 @@ absl::Status BddQueryEngine::PerformGarbageCollection() {
     for (const std::vector<SaturatingBddNodeIndex>& tree_entry :
          root.value->elements()) {
       for (SaturatingBddNodeIndex bdd_node : tree_entry) {
-        std::visit(Visitor{[](TooManyPaths) {},
+        std::visit(Visitor{[](BddSaturated) {},
                            [&](BddNodeIndex idx) {
                              if (!seen_nodes.Get(idx.value())) {
                                seen_nodes.Set(idx.value());

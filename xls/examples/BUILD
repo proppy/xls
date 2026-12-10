@@ -832,6 +832,7 @@ xls_benchmark_ir(
 xls_dslx_library(
     name = "ram_dslx",
     srcs = ["ram.x"],
+    visibility = ["//xls/examples:__subpackages__"],
 )
 
 xls_dslx_test(
@@ -1345,6 +1346,25 @@ xls_dslx_test(
 )
 
 xls_dslx_library(
+    name = "default_trait_dslx",
+    srcs = ["default_trait.x"],
+)
+
+xls_dslx_test(
+    name = "default_trait_test",
+    size = "small",
+    dslx_test_args = {"compare": "jit"},
+    library = ":default_trait_dslx",
+)
+
+xls_dslx_opt_ir(
+    name = "default_trait_opt_ir",
+    dslx_top = "origin",
+    ir_conv_args = {"lower_to_proc_scoped_channels": "true"},
+    library = ":default_trait_dslx",
+)
+
+xls_dslx_library(
     name = "xls_pipeline_dslx",
     srcs = ["xls_pipeline.x"],
 )
@@ -1384,7 +1404,7 @@ xls_dslx_ir(
     dslx_top = "Initiator",
     ir_conv_args = {
         "lower_to_proc_scoped_channels": "true",
-        "default_fifo_config": "depth: 2, bypass: true, " +
+        "default_fifo_config": "depth: 0, bypass: true, " +
                                "register_push_outputs: false, register_pop_outputs: false",
     },
     ir_file = "proc_network.ir",

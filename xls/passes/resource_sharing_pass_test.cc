@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -37,6 +38,7 @@
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xls/common/status/matchers.h"
+#include "xls/common/status/ret_check.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/estimators/area_model/area_estimator.h"
 #include "xls/estimators/area_model/area_estimators.h"
@@ -71,14 +73,24 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::_;
+using ::testing::AllOf;
+using ::testing::AnyOf;
+using ::testing::DoubleEq;
+using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using ::testing::Eq;
 using ::testing::Field;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::IsNull;
+using ::testing::Not;
+using ::testing::Optional;
+using ::testing::Pair;
 using ::testing::Pointee;
 using ::testing::Property;
+using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
 using ::xls::solvers::ScopedVerifyEquivalence;
 
@@ -104,12 +116,11 @@ INSTANTIATE_TYPED_TEST_SUITE_P(Baseline, ResourceSharingPassTestBase,
 
 class ResourceSharingPassTest : public IrTestBase {
  protected:
-  absl::StatusOr<VisibilityBuilder*> CreateVisibilityBuilder(
-      FunctionBase* f, int64_t next_node_id) {
+  absl::StatusOr<VisibilityBuilder*> CreateVisibilityBuilder(FunctionBase* f) {
     XLS_RETURN_IF_ERROR(bdd_engine_.Populate(f).status());
     XLS_RETURN_IF_ERROR(nda_.Attach(f).status());
     XLS_RETURN_IF_ERROR(bpa_.Populate(f));
-    visibility_builder_.emplace(next_node_id, &bdd_engine_, nda_, bpa_);
+    visibility_builder_.emplace(&bdd_engine_, nda_, bpa_);
     return &*visibility_builder_;
   }
 
@@ -133,9 +144,8 @@ TEST_F(ResourceSharingPassTest, CatchesCyclesBeforeTransforming) {
   BValue sel =
       fb.Select(cond, {X, Y, fb.Literal(UBits(0, 8)), fb.Literal(UBits(0, 8))});
   XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(sel));
-  int64_t next_node_id = 10;
   XLS_ASSERT_OK_AND_ASSIGN(VisibilityBuilder * visibility_builder,
-                           CreateVisibilityBuilder(f, next_node_id));
+                           CreateVisibilityBuilder(f));
 
   // Exercise producing a cycle by requesting to fold X into Y; yes, they are
   // not mutually exclusive, but the transformation doesn't have a feasible way
@@ -155,8 +165,7 @@ TEST_F(ResourceSharingPassTest, CatchesCyclesBeforeTransforming) {
   XLS_ASSERT_OK(nda_backwards.Attach(f));
   EXPECT_THAT(
       ResourceSharingPass::PerformFoldingActions(
-          f, next_node_id, visibility_builder, nda_backwards,
-          folding_actions_to_perform),
+          f, visibility_builder, nda_backwards, folding_actions_to_perform),
       StatusIs(absl::StatusCode::kInternal, HasSubstr("would create a cycle")));
 }
 
@@ -174,9 +183,8 @@ TEST_F(ResourceSharingPassTest,
   BValue A2 = fb.Add(x, x, SourceInfo(), "t");
   BValue sel = fb.Select(cond, {B0, B1, A2, fb.Literal(UBits(0, 8))});
   XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(sel));
-  int64_t next_node_id = f->node_count() + 1;
   XLS_ASSERT_OK_AND_ASSIGN(VisibilityBuilder * visibility_builder,
-                           CreateVisibilityBuilder(f, next_node_id));
+                           CreateVisibilityBuilder(f));
 
   // Action 1: Fold A1 into A0.
   VisibilityEdges edges_A1 = {
@@ -206,8 +214,7 @@ TEST_F(ResourceSharingPassTest,
   NodeBackwardDependencyAnalysis nda_backwards;
   XLS_ASSERT_OK(nda_backwards.Attach(f));
   XLS_EXPECT_OK(ResourceSharingPass::PerformFoldingActions(
-      f, next_node_id, visibility_builder, nda_backwards,
-      folding_actions_to_perform));
+      f, visibility_builder, nda_backwards, folding_actions_to_perform));
 }
 
 TEST_F(ResourceSharingPassTest,
@@ -224,9 +231,8 @@ TEST_F(ResourceSharingPassTest,
   BValue A2 = fb.Add(x, x, SourceInfo(), "t");
   BValue sel = fb.Select(cond, {B0, B1, A2, fb.Literal(UBits(0, 8))});
   XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(sel));
-  int64_t next_node_id = f->node_count() + 1;
   XLS_ASSERT_OK_AND_ASSIGN(VisibilityBuilder * visibility_builder,
-                           CreateVisibilityBuilder(f, next_node_id));
+                           CreateVisibilityBuilder(f));
 
   // Action 1: Fold A1 into A0.
   VisibilityEdges edges_A1{
@@ -254,10 +260,64 @@ TEST_F(ResourceSharingPassTest,
   folding_actions_to_perform.push_back(std::move(fold_2));
   NodeBackwardDependencyAnalysis nda_backwards;
   XLS_ASSERT_OK(nda_backwards.Attach(f));
+  EXPECT_THAT(
+      ResourceSharingPass::PerformFoldingActions(
+          f, visibility_builder, nda_backwards, folding_actions_to_perform),
+      IsOkAndHolds(ElementsAre(performed_folding)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       PerformFoldingActionsHandlesFoldedVisibilityNode) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  Type* u1 = p->GetBitsType(1);
+  BValue outer_sel = fb.Param("outer_sel", u1);
+  BValue sel_hi = fb.Param("sel_hi", u1);
+  BValue a = fb.Param("a", u1);
+  BValue b = fb.Param("b", u1);
+
+  // `cmp_lo` is returned directly as a visibility expression via `Concat`.
+  // Action 1 folds `x0 -> x1`, accumulating `cmp_lo` onto `x1`.
+  // Action 2 folds `cmp_lo -> cmp_other`.
+  // Action 3 folds `y0 -> y1`, consuming `cmp_lo` from precomputed vis.
+  // Action 4 folds `x1 -> x2`, consuming `cmp_lo` from accumulated vis.
+  BValue cmp_lo = fb.Eq(a, b, SourceInfo(), "cmp_lo");
+  BValue cmp_other = fb.Eq(a, sel_hi, SourceInfo(), "cmp_other");
+  BValue y0 = fb.Xor(a, b, SourceInfo(), "y0");
+  BValue y1 = fb.Xor(b, sel_hi, SourceInfo(), "y1");
+  BValue x0 = fb.Add(y0, a, SourceInfo(), "x0");
+  BValue x1 = fb.Add(y1, b, SourceInfo(), "x1");
+  BValue x2 = fb.Add(a, b, SourceInfo(), "x2");
+  BValue inner = fb.PrioritySelect(fb.Concat({sel_hi, cmp_lo}), {x0, x1}, x2);
+  BValue out = fb.PrioritySelect(outer_sel, {cmp_other}, inner);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(out));
+
+  XLS_ASSERT_OK_AND_ASSIGN(VisibilityBuilder * visibility_builder,
+                           CreateVisibilityBuilder(f));
+
+  std::vector<std::unique_ptr<NaryFoldingAction>> actions;
+  std::vector<const NaryFoldingAction*> expected;
+  auto add_fold = [&](Node* from, Node* from_arm, Node* to, Node* to_arm,
+                      Node* sink) {
+    actions.push_back(std::make_unique<NaryFoldingAction>(
+        std::vector<NodeVisibility>{
+            {.node = from, .edges = {{from_arm, sink}}, .sinks = {sink}}},
+        to, VisibilityEdges{{to_arm, sink}}, /*area_saved=*/1.0));
+    expected.push_back(actions.back().get());
+  };
+  add_fold(x0.node(), x0.node(), x1.node(), x1.node(), inner.node());
+  add_fold(cmp_lo.node(), inner.node(), cmp_other.node(), cmp_other.node(),
+           out.node());
+  add_fold(y0.node(), x0.node(), y1.node(), x1.node(), inner.node());
+  add_fold(x1.node(), x1.node(), x2.node(), x2.node(), inner.node());
+
+  NodeBackwardDependencyAnalysis nda_backwards;
+  XLS_ASSERT_OK(nda_backwards.Attach(f));
+  ScopedVerifyEquivalence check_equivalent(f, absl::Seconds(1));
   EXPECT_THAT(ResourceSharingPass::PerformFoldingActions(
-                  f, next_node_id, visibility_builder, nda_backwards,
-                  folding_actions_to_perform),
-              IsOkAndHolds(ElementsAre(performed_folding)));
+                  f, visibility_builder, nda_backwards, actions),
+              IsOkAndHolds(ElementsAreArray(expected)));
+  EXPECT_THAT(f->nodes(), Each(Property(&Node::IsDead, false)));
 }
 
 TEST_F(ResourceSharingPassTest, ReplaceOperandsIfChanged_Tests) {
@@ -569,8 +629,8 @@ TEST_F(ResourceSharingPassTest, SelectSubsetOfFoldsEachInputMuxEstimated) {
   XLS_ASSERT_OK(nda.Attach(f));
   BitProvenanceAnalysis bpa;
   XLS_ASSERT_OK(bpa.Populate(f));
-  VisibilityEstimator visibility_estimator(
-      f->node_count(), &bdd_engine, nda, bpa, &area_estimator, delay_estimator);
+  VisibilityEstimator visibility_estimator(&bdd_engine, nda, bpa,
+                                           &area_estimator, delay_estimator);
 
   // The shifted value is the same, so only the 6-bit shift amount needs muxing.
   absl::flat_hash_map<Node*, std::unique_ptr<EquivalenceMapping>> mappings;
@@ -631,7 +691,7 @@ TEST_F(ResourceSharingPassTest,
   BValue shll_1 = fb.Shll(a, b);
   BValue shll_2 = fb.Shll(b, a);
 
-  // Gate usage of the shifts by high BDD path count xor operations and only one
+  // Gate usage of the shifts by high BDD complexity xor operations and only one
   // operation on a shared variable `opcode` to exercise pairwise visibility's
   // strength. Then verify only pairwise visibility proves mutual exclusivity.
   BValue sh1_gated =
@@ -762,8 +822,8 @@ TEST_F(ResourceSharingPassTest,
   // while placing sel_split first in the return tuple so IR dumping places
   // mul_split_* earlier in topological order after round-tripping.
   // With 5 pairs of (x_i, y_i), `cond = Or_i(x_i & y_i)` stays within the
-  // OperandVisibilityAnalysis edge path limit under interleaved BDD variable
-  // order (x0, y0, ..., x4, y4) and exceeds it under split order
+  // OperandVisibilityAnalysis edge complexity limit under interleaved BDD
+  // variable order (x0, y0, ..., x4, y4) and exceeds it under split order
   // (x0..x4, y0..y4) triggered when `split_cond = Xor(And(x), Or(y))` is
   // evaluated first.
   BValue cond = fb.Or(interleaved_terms);
@@ -846,6 +906,1339 @@ TEST_F(ResourceSharingPassTest,
                   f, mutual_exclusivity, visibilities,
                   ResourceSharingPass::kDefaultConfig),
               IsOkAndHolds(IsEmpty()));
+}
+
+// Returns all nodes of the given `op` from the first matching decomposition of
+// `node`, sorted by node ID for deterministic indexing.
+absl::StatusOr<std::vector<CompositionPart>> DecomposeParts(
+    Node* node, Op op, int64_t composition_id = 0) {
+  XLS_ASSIGN_OR_RETURN(std::vector<std::shared_ptr<EquivalenceMapping>> decomps,
+                       GetNodeEquivalenceMapper().ComputeDecompositions(node));
+  std::vector<CompositionPart> parts;
+  for (const std::shared_ptr<EquivalenceMapping>& decomp : decomps) {
+    for (Node* part : decomp->dst()->function_base()->nodes()) {
+      if (part->op() == op) {
+        parts.push_back(CompositionPart{
+            .mapping = decomp, .part = part, .composition_id = composition_id});
+      }
+    }
+    if (!parts.empty()) {
+      absl::c_sort(parts,
+                   [](const CompositionPart& a, const CompositionPart& b) {
+                     return a.part->id() < b.part->id();
+                   });
+      return parts;
+    }
+  }
+  return absl::NotFoundError("Decomposition part not found");
+}
+
+absl::StatusOr<CompositionPart> DecomposeFirstPart(Node* node, Op op,
+                                                   int64_t composition_id = 0) {
+  XLS_ASSIGN_OR_RETURN(std::vector<CompositionPart> parts,
+                       DecomposeParts(node, op, composition_id));
+  return std::move(parts.front());
+}
+
+int64_t CountNodesWithWidth(FunctionBase* f, Op op, int64_t bit_count) {
+  return absl::c_count_if(f->nodes(), [op, bit_count](Node* n) {
+    return n->op() == op && n->BitCountOrDie() == bit_count;
+  });
+}
+
+absl::StatusOr<ResourceSharingPass::NodeToMappings> MakeMappings(
+    absl::Span<const NodeVisibility> froms, const NodeVisibility& to) {
+  std::vector<Node*> srcs;
+  srcs.reserve(froms.size());
+  for (const NodeVisibility& from : froms) {
+    srcs.push_back(from.GetNodeOrPart());
+  }
+  XLS_ASSIGN_OR_RETURN(
+      std::optional<ResourceSharingPass::NodeToMappings> mappings,
+      GetNodeEquivalenceMapper().ComputeMappings(srcs, to.GetNodeOrPart()));
+  if (!mappings.has_value()) {
+    return absl::InvalidArgumentError("No equivalence mapping for fold");
+  }
+  return std::move(*mappings);
+}
+
+absl::StatusOr<std::unique_ptr<BinaryFoldingAction>> MakeBinaryFold(
+    const NodeVisibility& from, const NodeVisibility& to) {
+  XLS_ASSIGN_OR_RETURN(ResourceSharingPass::NodeToMappings mappings,
+                       MakeMappings({from}, to));
+  XLS_RET_CHECK(from.sinks == to.sinks);
+  return std::make_unique<BinaryFoldingAction>(
+      from.node, to.node, from.edges, to.edges,
+      /*area_saved=*/0.0, std::move(mappings), std::move(to.sinks),
+      from.composition, to.composition);
+}
+
+struct NaryFoldSpec {
+  std::vector<NodeVisibility> froms;
+  NodeVisibility to;
+  double area_saved = 0.0;
+};
+
+absl::StatusOr<std::unique_ptr<NaryFoldingAction>> MakeNaryFold(
+    const NaryFoldSpec& spec) {
+  XLS_ASSIGN_OR_RETURN(ResourceSharingPass::NodeToMappings mappings,
+                       MakeMappings(spec.froms, spec.to));
+  std::vector<NodeVisibility> froms = spec.froms;
+  return std::make_unique<NaryFoldingAction>(
+      std::move(froms), spec.to.node, spec.to.edges, spec.area_saved,
+      std::move(mappings), spec.to.composition);
+}
+
+absl::StatusOr<std::vector<std::unique_ptr<NaryFoldingAction>>> MakeNaryFolds(
+    absl::Span<const NaryFoldSpec> specs) {
+  std::vector<std::unique_ptr<NaryFoldingAction>> actions;
+  actions.reserve(specs.size());
+  for (const NaryFoldSpec& spec : specs) {
+    XLS_ASSIGN_OR_RETURN(actions.emplace_back(), MakeNaryFold(spec));
+  }
+  return actions;
+}
+
+testing::Matcher<const std::unique_ptr<NaryFoldingAction>&> FoldMatches(
+    const NaryFoldSpec& spec) {
+  std::vector<testing::Matcher<NodeVisibility>> from_matchers;
+  from_matchers.reserve(spec.froms.size());
+  for (const NodeVisibility& from : spec.froms) {
+    from_matchers.push_back(
+        AllOf(Field(&NodeVisibility::node, Eq(from.node)),
+              Field(&NodeVisibility::composition, Eq(from.composition))));
+  }
+  return Pointee(AllOf(
+      Property(&NaryFoldingAction::GetFrom, ElementsAreArray(from_matchers)),
+      Property(&NaryFoldingAction::GetTo, Eq(spec.to.node)),
+      Property(&NaryFoldingAction::to_composition, Eq(spec.to.composition))));
+}
+
+testing::Matcher<const std::vector<std::unique_ptr<NaryFoldingAction>>&>
+FoldsMatch(absl::Span<const NaryFoldSpec> specs) {
+  std::vector<testing::Matcher<const std::unique_ptr<NaryFoldingAction>&>>
+      matchers;
+  matchers.reserve(specs.size());
+  for (const NaryFoldSpec& spec : specs) {
+    matchers.push_back(FoldMatches(spec));
+  }
+  return ElementsAreArray(matchers);
+}
+
+absl::StatusOr<std::pair<std::vector<std::unique_ptr<NaryFoldingAction>>, bool>>
+LegalizeFolds(absl::Span<const NaryFoldSpec> specs,
+              const absl::btree_set<ResourceSharingPass::MutuallyExclPair>&
+                  mutual_exclusivity,
+              const NodeBackwardDependencyAnalysis& nda_backwards,
+              const AreaEstimator* area_estimator = nullptr) {
+  XLS_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<NaryFoldingAction>> actions,
+                       MakeNaryFolds(specs));
+  if (area_estimator != nullptr) {
+    return ResourceSharingPass::LegalizeSequenceOfFolding(
+        actions, mutual_exclusivity, nda_backwards, *area_estimator,
+        ResourceSharingPass::kDefaultConfig);
+  }
+  return ResourceSharingPass::LegalizeSequenceOfFolding(
+      actions, mutual_exclusivity, nda_backwards, std::nullopt,
+      ResourceSharingPass::kDefaultConfig);
+}
+
+// Scales `UMul` area quadratically so a 4-way decomposition has identical
+// multiplier area to its parent while exposing the adder-tree overhead.
+class UMulWeightedMockAreaEstimator : public AreaEstimator {
+ public:
+  UMulWeightedMockAreaEstimator() : AreaEstimator("umul_weighted_mock") {}
+
+  absl::StatusOr<double> GetOperationAreaInSquareMicrons(
+      Node* node) const override {
+    if (node->OpIn({Op::kParam, Op::kLiteral, Op::kBitSlice, Op::kConcat,
+                    Op::kZeroExt})) {
+      return 0.0;
+    }
+    int64_t width = node->GetType()->GetFlatBitCount();
+    if (node->op() == Op::kUMul) {
+      return static_cast<double>(width * width);
+    }
+    return static_cast<double>(width);
+  }
+
+  absl::StatusOr<double> GetOneBitRegisterAreaInSquareMicrons() const override {
+    return 1.0;
+  }
+};
+
+// Builds a `FoldingGraph` from `{from, to}` pairs and runs
+// `SelectFoldingActionsForGraph` using `area_estimator`.
+absl::StatusOr<std::vector<std::unique_ptr<NaryFoldingAction>>>
+SelectGraphFolds(
+    FunctionBase* f,
+    absl::Span<const std::pair<NodeVisibility, NodeVisibility>> edges,
+    const absl::btree_set<ResourceSharingPass::MutuallyExclPair>&
+        mutual_exclusivity,
+    const ResourceSharingPass::VisibilityAnalyses& visibility,
+    const AreaEstimator& area_estimator,
+    const ResourceSharingPass& pass = ResourceSharingPass()) {
+  std::vector<std::unique_ptr<BinaryFoldingAction>> folds;
+  folds.reserve(edges.size());
+  for (const auto& [from, to] : edges) {
+    XLS_ASSIGN_OR_RETURN(folds.emplace_back(), MakeBinaryFold(from, to));
+  }
+  FoldingGraph graph(f, std::move(folds));
+
+  XLS_ASSIGN_OR_RETURN(const DelayEstimator* delay_estimator,
+                       GetDelayEstimator("unit"));
+  OptimizationPassOptions opts;
+  opts.enable_resource_sharing = true;
+  opts.area_estimator = &area_estimator;
+  opts.delay_estimator = delay_estimator;
+  OptimizationContext context;
+  return pass.SelectFoldingActionsForGraph(
+      f, &graph, mutual_exclusivity, visibility, GetNodeEquivalenceMapper(),
+      opts, context);
+}
+
+TEST_F(ResourceSharingPassTest,
+       SelectAllFoldingActionsBatchesAndRanksCompetingCandidates) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  Type* u8 = p->GetBitsType(8);
+  BValue cond = fb.Param("cond", p->GetBitsType(2));
+  BValue x = fb.Param("x", u8);
+  BValue y = fb.Param("y", u8);
+  BValue a = fb.Param("a", u8);
+  BValue b = fb.Param("b", u8);
+
+  // `s0` has lowest ID and conflicts with `s1` and `s2`. This creates competing
+  // batches `{s0}` and `{s1, s2}` targeting `dst`.
+  BValue s0 = fb.UMul(x, y, /*result_width=*/16, SourceInfo(), "s0");
+  BValue s1 = fb.UMul(a, b, /*result_width=*/16, SourceInfo(), "s1");
+  BValue s2 = fb.UMul(a, b, /*result_width=*/16, SourceInfo(), "s2");
+  BValue dst = fb.UMul(x, y, /*result_width=*/16, SourceInfo(), "dst");
+  BValue arm1 = fb.Add(s0, s1);
+  BValue arm2 = fb.Add(s0, s2);
+  BValue sel = fb.Select(cond, {dst, arm1, arm2, fb.Literal(UBits(0, 16))});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(sel));
+  XLS_ASSERT_OK_AND_ASSIGN(ResourceSharingPass::VisibilityAnalyses visibility,
+                           ResourceSharingPass::VisibilityAnalyses::Create(
+                               f, ResourceSharingPass::kDefaultConfig));
+
+  auto vis = [&](Node* node, VisibilityEdges edges) {
+    return NodeVisibility{
+        .node = node, .edges = std::move(edges), .sinks = {sel.node()}};
+  };
+  NodeVisibility s0_vis =
+      vis(s0.node(), {{arm1.node(), sel.node()}, {arm2.node(), sel.node()}});
+  NodeVisibility s1_vis = vis(s1.node(), {{arm1.node(), sel.node()}});
+  NodeVisibility s2_vis = vis(s2.node(), {{arm2.node(), sel.node()}});
+  NodeVisibility dst_vis = vis(dst.node(), {{dst.node(), sel.node()}});
+  absl::btree_set<ResourceSharingPass::MutuallyExclPair> mutual_exclusivity = {
+      {s0.node(), dst.node()},
+      {s1.node(), dst.node()},
+      {s2.node(), dst.node()},
+      {s1.node(), s2.node()},
+  };
+  std::vector<std::pair<NodeVisibility, NodeVisibility>> edges = {
+      {s0_vis, dst_vis}, {s1_vis, dst_vis}, {s2_vis, dst_vis}};
+  ResourceSharingPass always_pass(
+      ResourceSharingPass::ProfitabilityGuard::kAlways);
+
+  // Positive savings: batch 1 (`{s1, s2}`) beats greedy batch 0 (`{s0}`).
+  UMulWeightedMockAreaEstimator umul_weighted_area;
+  EXPECT_THAT(SelectGraphFolds(f, edges, mutual_exclusivity, visibility,
+                               umul_weighted_area, always_pass),
+              IsOkAndHolds(FoldsMatch({{{s1_vis, s2_vis}, dst_vis}})));
+
+  // Negative savings: still folds despite negative area estimates, preferring
+  // the smaller area regression `{s0}` over `{s1, s2}`.
+  XLS_ASSERT_OK_AND_ASSIGN(const AreaEstimator* unit_area,
+                           GetAreaEstimator("unit"));
+  EXPECT_THAT(SelectGraphFolds(f, edges, mutual_exclusivity, visibility,
+                               *unit_area, always_pass),
+              IsOkAndHolds(FoldsMatch({{{s0_vis}, dst_vis}})));
+}
+
+// 4-way `select` setup with three large multiplies and `num_small` small
+// multiplies (with one input not-ed to cause `delay_increase = 1` on unit delay
+// estimation if folding with a large multiply):
+// Bill of materials:
+//   big_a, big_b = umul(a_i: u4, b_i: u4) -> u8
+//   big_c        = mul(a2: u4, b2: u4) -> u8 (configurable as an umul OR smul)
+//   small[0..n-1] = umul(not(x_i: u2), y_i: u2) -> u4
+//   ret = sel(cond: u2, {big_a, big_b, zext(sum(small), 8), big_c})
+//   a_parts, b_parts, c_parts are 4-way decompositions of big_a, big_b, big_c.
+//   alt_a_part is a part from a distinct decomposition instance of big_a.
+struct DecomposedMulSetup {
+  // Default minimum area savings to consider a fold when not using the "always
+  // fold" prof guard heuristic.
+  static constexpr double kMinAreaSavings = 1.0;
+
+  Function* f = nullptr;
+  ResourceSharingPass::VisibilityAnalyses visibility;
+  absl::btree_set<ResourceSharingPass::MutuallyExclPair> mutual_exclusivity;
+  NodeVisibility big_a;
+  NodeVisibility big_b;
+  NodeVisibility big_c;
+  std::vector<NodeVisibility> a_parts;
+  // Part from an independent ComputeDecompositions(big_a) call in a distinct
+  // decomposition FunctionBase. Helps check if we identify conflicting decomps.
+  NodeVisibility alt_a_part;
+  std::vector<NodeVisibility> b_parts;
+  std::vector<NodeVisibility> c_parts;
+  std::vector<NodeVisibility> small;
+
+  absl::StatusOr<
+      std::pair<std::vector<std::unique_ptr<NaryFoldingAction>>, bool>>
+  Legalize(absl::Span<const NaryFoldSpec> specs,
+           const AreaEstimator* area_estimator = nullptr) const {
+    return LegalizeFolds(specs, mutual_exclusivity, *visibility.nda_backwards,
+                         area_estimator);
+  }
+
+  absl::StatusOr<
+      std::pair<std::vector<std::unique_ptr<NaryFoldingAction>>, bool>>
+  LegalizeBinary(
+      absl::Span<const std::pair<NodeVisibility, NodeVisibility>> edge_specs,
+      const AreaEstimator& area_estimator) const {
+    std::vector<std::unique_ptr<BinaryFoldingAction>> owned_edges;
+    std::vector<BinaryFoldingAction*> edges;
+    owned_edges.reserve(edge_specs.size());
+    edges.reserve(edge_specs.size());
+    for (const auto& [from, to] : edge_specs) {
+      XLS_ASSIGN_OR_RETURN(owned_edges.emplace_back(),
+                           MakeBinaryFold(from, to));
+      edges.push_back(owned_edges.back().get());
+    }
+    return ResourceSharingPass::LegalizeBinaryFoldingActions(
+        f, edges, mutual_exclusivity, visibility, GetNodeEquivalenceMapper(),
+        area_estimator);
+  }
+
+  absl::StatusOr<std::vector<std::unique_ptr<NaryFoldingAction>>> SelectFolds(
+      absl::Span<const std::pair<NodeVisibility, NodeVisibility>> edges,
+      const ResourceSharingPass& pass = ResourceSharingPass(
+          ResourceSharingPass::ProfitabilityGuard::kInDegree,
+          kMinAreaSavings)) const {
+    UMulWeightedMockAreaEstimator area_estimator;
+    return SelectGraphFolds(f, edges, mutual_exclusivity, visibility,
+                            area_estimator, pass);
+  }
+
+  static absl::StatusOr<DecomposedMulSetup> Create(Package* p,
+                                                   std::string_view fn_name,
+                                                   int num_small = 5,
+                                                   Op big_c_op = Op::kUMul) {
+    if (num_small <= 0) {
+      return absl::InvalidArgumentError("num_small must be positive");
+    }
+    XLS_RET_CHECK(big_c_op == Op::kUMul || big_c_op == Op::kSMul);
+    FunctionBuilder fb(fn_name, p);
+    Type* u2 = p->GetBitsType(2);
+    Type* u4 = p->GetBitsType(4);
+    BValue cond = fb.Param("cond", u2);
+    BValue big_a = fb.UMul(fb.Param("a0", u4), fb.Param("b0", u4),
+                           /*result_width=*/8, SourceInfo(), "big_a");
+    BValue big_b = fb.UMul(fb.Param("a1", u4), fb.Param("b1", u4),
+                           /*result_width=*/8, SourceInfo(), "big_b");
+
+    // Invert one operand on each small multiply so unit delay is 2 (vs. 1 for
+    // large multiplies), producing `delay_increase = 1` per fold.
+    std::vector<Node*> small_nodes;
+    small_nodes.reserve(num_small);
+    BValue sum_small;
+    for (int i = 0; i < num_small; ++i) {
+      BValue m =
+          fb.UMul(fb.Not(fb.Param("x" + std::to_string(i), u2)),
+                  fb.Param("y" + std::to_string(i), u2),
+                  /*result_width=*/4, SourceInfo(), "sm" + std::to_string(i));
+      small_nodes.push_back(m.node());
+      sum_small = i == 0 ? m : fb.Add(sum_small, m);
+    }
+    BValue sum_ext = fb.ZeroExtend(sum_small, /*new_bit_count=*/8);
+
+    // Built after `small` so `c_parts` sort after `small` by node ID.
+    BValue big_c = big_c_op == Op::kSMul
+                       ? fb.SMul(fb.Param("a2", u4), fb.Param("b2", u4),
+                                 /*result_width=*/8, SourceInfo(), "big_c")
+                       : fb.UMul(fb.Param("a2", u4), fb.Param("b2", u4),
+                                 /*result_width=*/8, SourceInfo(), "big_c");
+    BValue sel = fb.Select(cond, {big_a, big_b, sum_ext, big_c});
+    XLS_ASSIGN_OR_RETURN(Function * f, fb.BuildWithReturnValue(sel));
+    XLS_ASSIGN_OR_RETURN(ResourceSharingPass::VisibilityAnalyses visibility,
+                         ResourceSharingPass::VisibilityAnalyses::Create(
+                             f, ResourceSharingPass::kDefaultConfig));
+
+    auto vis = [&](Node* node, Node* arm,
+                   std::optional<CompositionPart> comp = std::nullopt) {
+      return NodeVisibility{.node = node,
+                            .edges = {{arm, sel.node()}},
+                            .sinks = {sel.node()},
+                            .composition = std::move(comp)};
+    };
+    auto build_parts =
+        [&](Node* big,
+            Op op = Op::kUMul) -> absl::StatusOr<std::vector<NodeVisibility>> {
+      XLS_ASSIGN_OR_RETURN(std::vector<CompositionPart> raw_parts,
+                           DecomposeParts(big, op));
+      if (raw_parts.size() != 4) {
+        return absl::FailedPreconditionError(
+            "Expected 4 multiply decomposition parts");
+      }
+      std::vector<NodeVisibility> parts;
+      parts.reserve(raw_parts.size());
+      for (CompositionPart& part : raw_parts) {
+        parts.push_back(vis(big, big, std::move(part)));
+      }
+      return parts;
+    };
+    XLS_ASSIGN_OR_RETURN(std::vector<NodeVisibility> a_parts,
+                         build_parts(big_a.node()));
+    XLS_ASSIGN_OR_RETURN(
+        CompositionPart alt_comp,
+        DecomposeFirstPart(big_a.node(), Op::kUMul, /*composition_id=*/1));
+    if (a_parts[0].composition->part->function_base() ==
+        alt_comp.part->function_base()) {
+      return absl::InternalError(
+          "Expected distinct decomposition FunctionBase across calls");
+    }
+    XLS_ASSIGN_OR_RETURN(std::vector<NodeVisibility> b_parts,
+                         build_parts(big_b.node()));
+    XLS_ASSIGN_OR_RETURN(std::vector<NodeVisibility> c_parts,
+                         build_parts(big_c.node(), big_c_op));
+
+    absl::btree_set<ResourceSharingPass::MutuallyExclPair> mutual_exclusivity =
+        {
+            {big_a.node(), big_b.node()},
+            {big_a.node(), big_c.node()},
+            {big_b.node(), big_c.node()},
+    };
+    std::vector<NodeVisibility> small;
+    small.reserve(small_nodes.size());
+    for (Node* m : small_nodes) {
+      small.push_back(vis(m, sum_ext.node()));
+      mutual_exclusivity.insert({m, big_a.node()});
+      mutual_exclusivity.insert({m, big_b.node()});
+      mutual_exclusivity.insert({m, big_c.node()});
+    }
+    return DecomposedMulSetup{
+        .f = f,
+        .visibility = std::move(visibility),
+        .mutual_exclusivity = std::move(mutual_exclusivity),
+        .big_a = vis(big_a.node(), big_a.node()),
+        .big_b = vis(big_b.node(), big_b.node()),
+        .big_c = vis(big_c.node(), big_c.node()),
+        .a_parts = std::move(a_parts),
+        .alt_a_part = vis(big_a.node(), big_a.node(), std::move(alt_comp)),
+        .b_parts = std::move(b_parts),
+        .c_parts = std::move(c_parts),
+        .small = std::move(small),
+    };
+  }
+};
+
+// Skipping conflicting actions (targeting an already decomposed destination or
+// decomposing an already folded source) neither decomposes the skipped source,
+// leaks precomputed visibility nodes, nor pollutes accumulated visibility.
+TEST_F(
+    ResourceSharingPassTest,
+    PerformFoldingActionsSkipsConflictingActionsWithoutCorruptingVisibility) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/2));
+  XLS_ASSERT_OK_AND_ASSIGN(CompositionPart sm0_comp,
+                           DecomposeFirstPart(tc.small[0].node, Op::kUMul));
+  NodeVisibility sm0_part = tc.small[0];
+  sm0_part.composition = std::move(sm0_comp);
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<NaryFoldingAction>> actions,
+      MakeNaryFolds({
+          // Runs: decomposes `big_a` and folds `small[0]` into `a_parts[0]`.
+          {{tc.small[0]}, tc.a_parts[0]},
+          // Skipped: `big_a` was already decomposed. Uses arm `big_b` solely
+          // here so skipped visibility expressions must be cleaned up.
+          {{tc.big_b}, tc.big_a},
+          // Skipped: `small[0]` was already folded; must neither decompose
+          // `small[0]` nor pollute `c_parts[0]`'s visibility for the next
+          // action.
+          {{sm0_part}, tc.c_parts[0]},
+          // Runs: decomposes `big_c` and folds `c_parts[0]` into `small[1]`
+          // (same arm as `small[0]`) with uncorrupted visibility.
+          {{tc.c_parts[0]}, tc.small[1]},
+      }));
+
+  ScopedVerifyEquivalence sve(tc.f);
+  EXPECT_THAT(
+      ResourceSharingPass::PerformFoldingActions(tc.f, tc.visibility, actions),
+      IsOkAndHolds(ElementsAre(actions[0].get(), actions[3].get())));
+  // 9 muls: `big_b` (u8), 4 decomposed `big_a` parts (u4), 3 unshared `big_c`
+  // parts (u4), shared `small[1]` (u4).
+  EXPECT_EQ(NumberOfMultiplications(tc.f), 9);
+  EXPECT_EQ(CountNodesWithWidth(tc.f, Op::kUMul, 8), 1);
+  EXPECT_EQ(CountNodesWithWidth(tc.f, Op::kUMul, 4), 8);
+  EXPECT_THAT(tc.f->nodes(), Each(Property(&Node::IsDead, false)));
+}
+
+// PerformFoldingActions returns an error if asked to decompose a destination
+// node that was already mutated in-place by an earlier undecomposed fold.
+TEST_F(ResourceSharingPassTest,
+       PerformFoldingActionsErrorsOnDecomposingAlreadyMutatedTarget) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<NaryFoldingAction>> actions,
+      MakeNaryFolds({
+          {{tc.big_b}, tc.big_a},
+          {{tc.small[0]}, tc.a_parts[0]},
+      }));
+
+  EXPECT_THAT(
+      ResourceSharingPass::PerformFoldingActions(tc.f, tc.visibility, actions),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("already mutated")));
+}
+
+// PerformFoldingActions returns an error if separate actions attempt different
+// decompositions of the same node (either on the destination or source side).
+TEST_F(ResourceSharingPassTest,
+       PerformFoldingActionsErrorsOnConflictingDecompositionsAcrossActions) {
+  for (bool conflict_on_dest : {true, false}) {
+    auto p = CreatePackage();
+    XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                             DecomposedMulSetup::Create(p.get(), TestName()));
+    NaryFoldSpec conflicting = conflict_on_dest
+                                   ? NaryFoldSpec{{tc.small[1]}, tc.alt_a_part}
+                                   : NaryFoldSpec{{tc.alt_a_part}, tc.small[1]};
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::vector<std::unique_ptr<NaryFoldingAction>> actions,
+        MakeNaryFolds(
+            {{{tc.small[0]}, tc.a_parts[0]}, std::move(conflicting)}));
+
+    EXPECT_THAT(
+        ResourceSharingPass::PerformFoldingActions(tc.f, tc.visibility,
+                                                   actions),
+        StatusIs(absl::StatusCode::kInternal, HasSubstr("already decomposed")));
+  }
+}
+
+// Transformation supports mixed `from`-side and `to`-side decompositions
+// without mutating the input NaryFoldingAction.
+TEST_F(ResourceSharingPassTest,
+       PerformFoldingActionsRealizesFromAndToDecompositionsWithoutMutating) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue sel = fb.Param("sel", p->GetBitsType(2));
+  BValue a = fb.Param("a", p->GetBitsType(2));
+  BValue b = fb.Param("b", p->GetBitsType(2));
+  BValue c = fb.Param("c", p->GetBitsType(1));
+  BValue from_mul4 = fb.UMul(a, b, /*result_width=*/4);
+  BValue from_smul2 = fb.SMul(c, c, /*result_width=*/2);
+  BValue to_mul4 = fb.UMul(b, a, /*result_width=*/4);
+  BValue case1 = fb.ZeroExtend(from_smul2, 4);
+  BValue out = fb.PrioritySelect(sel, {from_mul4, case1}, to_mul4);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(out));
+  XLS_ASSERT_OK_AND_ASSIGN(ResourceSharingPass::VisibilityAnalyses visibility,
+                           ResourceSharingPass::VisibilityAnalyses::Create(
+                               f, ResourceSharingPass::kDefaultConfig));
+
+  XLS_ASSERT_OK_AND_ASSIGN(CompositionPart from_comp,
+                           DecomposeFirstPart(from_mul4.node(), Op::kUMul));
+  XLS_ASSERT_OK_AND_ASSIGN(CompositionPart to_comp,
+                           DecomposeFirstPart(to_mul4.node(), Op::kUMul));
+
+  Node* orig_from_mul = from_mul4.node();
+  Node* orig_from_smul = from_smul2.node();
+  Node* orig_to_mul = to_mul4.node();
+  NaryFoldSpec spec{
+      .froms = {{.node = orig_from_mul,
+                 .edges = {{orig_from_mul, out.node()}},
+                 .sinks = {out.node()},
+                 .composition = from_comp},
+                {.node = orig_from_smul,
+                 .edges = {{case1.node(), out.node()}},
+                 .sinks = {out.node()}}},
+      .to = {.node = orig_to_mul,
+             .edges = {{orig_to_mul, out.node()}},
+             .sinks = {out.node()},
+             .composition = to_comp},
+      .area_saved = 10.0,
+  };
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<NaryFoldingAction>> actions,
+      MakeNaryFolds({spec}));
+
+  ScopedVerifyEquivalence sve(f);
+  EXPECT_THAT(
+      ResourceSharingPass::PerformFoldingActions(f, visibility, actions),
+      IsOkAndHolds(ElementsAre(actions[0].get())));
+  // 7 muls: 6 unshared u2 parts (3 from each decomposition) + 1 shared s2 smul.
+  EXPECT_EQ(NumberOfMultiplications(f), 7);
+  EXPECT_EQ(CountNodesWithWidth(f, Op::kUMul, 2), 6);
+  EXPECT_EQ(CountNodesWithWidth(f, Op::kSMul, 2), 1);
+  EXPECT_THAT(f->nodes(), Each(Property(&Node::IsDead, false)));
+
+  // Expect that the nary fold points to original nodes.
+  EXPECT_THAT(actions, FoldsMatch({spec}));
+  EXPECT_THAT(
+      actions[0]->mappings(),
+      UnorderedElementsAre(Pair(from_comp.part, _), Pair(orig_from_smul, _),
+                           Pair(to_comp.part, _)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeAllowsMultiplePartFoldingsBetweenSameDecomposedNodes) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+
+  // Creates entry for folding with adders in adder tree of decomposed muls:
+  auto set_part = [](const NodeVisibility& base, Node* part) {
+    NodeVisibility nv = base;
+    nv.composition->part = part;
+    return nv;
+  };
+  Node* a_final_add = tc.a_parts[0].composition->mapping->dst();
+  Node* b_final_add = tc.b_parts[0].composition->mapping->dst();
+  ASSERT_EQ(a_final_add->op(), Op::kAdd);
+  ASSERT_EQ(a_final_add->operand(0)->op(), Op::kAdd);
+  NodeVisibility a_add0 = set_part(tc.a_parts[0], a_final_add->operand(0));
+  NodeVisibility a_add1 = set_part(tc.a_parts[0], a_final_add);
+  NodeVisibility b_add0 = set_part(tc.b_parts[0], b_final_add->operand(0));
+  NodeVisibility b_add1 = set_part(tc.b_parts[0], b_final_add);
+
+  // Dependent intra decomposition parts form a cycle; one fold must be dropped.
+  EXPECT_THAT(tc.Legalize({{{a_add0}, b_add1}, {{b_add0}, a_add1}}),
+              IsOkAndHolds(Pair(FoldsMatch({{{a_add0}, b_add1}}), true)));
+
+  // Distinct, parallel parts from the same decomposed nodes can all fold,
+  // including later adders (add1) folded before earlier adders (add0).
+  std::vector<NaryFoldSpec> valid_folds = {
+      {{tc.a_parts[0]}, tc.b_parts[0]},
+      {{tc.a_parts[1], tc.b_parts[1]}, tc.small[0]},
+      {{a_add1}, b_add1},
+      {{a_add0}, b_add0},
+  };
+  XLS_ASSERT_OK_AND_ASSIGN((auto [legalized, modified]),
+                           tc.Legalize(valid_folds));
+  EXPECT_FALSE(modified);
+  EXPECT_THAT(legalized, FoldsMatch(valid_folds));
+  ScopedVerifyEquivalence sve(tc.f);
+  EXPECT_THAT(ResourceSharingPass::PerformFoldingActions(tc.f, tc.visibility,
+                                                         legalized),
+              IsOkAndHolds(SizeIs(4)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeRemovesFoldingsTargetingSameDecomposedPart) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+  EXPECT_THAT(
+      tc.Legalize({{{tc.small[0]}, tc.a_parts[0]},
+                   {{tc.small[1]}, tc.a_parts[0]},
+                   {{tc.small[2]}, tc.a_parts[0]}}),
+      IsOkAndHolds(Pair(FoldsMatch({{{tc.small[0]}, tc.a_parts[0]}}), true)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeDropsDuplicateDecomposedSourcePartAndDeductsPartArea) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/2,
+                                 Op::kSMul));
+
+  // Dropping only the conflicting source part from an n-ary fold keeps
+  // `c_parts[0]` and deducts the part width (4.0), not `big_a`'s width (8.0).
+  BitWidthMockAreaEstimator area_estimator;
+  XLS_ASSERT_OK_AND_ASSIGN((auto [legalized, modified]),
+                           tc.Legalize(
+                               {
+                                   {{tc.a_parts[0]}, tc.small[0]},
+                                   {{tc.a_parts[0], tc.c_parts[0]},
+                                    tc.b_parts[0],
+                                    /*area_saved=*/20.0},
+                               },
+                               &area_estimator));
+  EXPECT_TRUE(modified);
+  EXPECT_THAT(
+      legalized,
+      ElementsAre(
+          FoldMatches({{tc.a_parts[0]}, tc.small[0]}),
+          AllOf(
+              FoldMatches({{tc.c_parts[0]}, tc.b_parts[0]}),
+              Pointee(Property(&NaryFoldingAction::area_saved, DoubleEq(16.0))),
+              Pointee(Property(&NaryFoldingAction::mappings,
+                               UnorderedElementsAre(
+                                   Pair(tc.c_parts[0].GetNodeOrPart(), _),
+                                   Pair(tc.b_parts[0].GetNodeOrPart(), _)))))));
+  ScopedVerifyEquivalence sve(tc.f);
+  EXPECT_THAT(ResourceSharingPass::PerformFoldingActions(tc.f, tc.visibility,
+                                                         legalized),
+              IsOkAndHolds(SizeIs(2)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeDropsFoldWithIncompatibleCompositionOnSameNode) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+
+  // Folding into `a_parts[0]` rejects undecomposed/alternate destinations and
+  // an undecomposed source on `big_a`.
+  EXPECT_THAT(
+      tc.Legalize({
+          {{tc.small[0]}, tc.a_parts[0]},
+          {{tc.small[1]}, tc.big_a},
+          {{tc.c_parts[0]}, tc.alt_a_part},
+          {{tc.big_a}, tc.big_b},
+      }),
+      IsOkAndHolds(Pair(FoldsMatch({{{tc.small[0]}, tc.a_parts[0]}}), true)));
+
+  // Folding from `a_parts[0]` rejects undecomposed/alternate sources and an
+  // undecomposed destination on `big_a`.
+  EXPECT_THAT(
+      tc.Legalize({
+          {{tc.a_parts[0]}, tc.small[0]},
+          {{tc.big_a}, tc.big_b},
+          {{tc.alt_a_part}, tc.small[1]},
+          {{tc.c_parts[0]}, tc.big_a},
+      }),
+      IsOkAndHolds(Pair(FoldsMatch({{{tc.a_parts[0]}, tc.small[0]}}), true)));
+
+  // Folding undecomposed `big_a` and `big_b` rejects subsequent decomposed
+  // folds on either node.
+  EXPECT_THAT(tc.Legalize({
+                  {{tc.big_a}, tc.big_b},
+                  {{tc.a_parts[0]}, tc.small[0]},
+                  {{tc.small[0]}, tc.b_parts[0]},
+              }),
+              IsOkAndHolds(Pair(FoldsMatch({{{tc.big_a}, tc.big_b}}), true)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeDropsConflictingChainedFoldOnDecomposedNode) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+
+  // Distinct parts of `big_a` are used simultaneously; they cannot be shared
+  // directly (`a_parts[1] -> a_parts[2]`), transitively through `small[0]`, or
+  // by cycling back onto `a_parts[0]`. A mutually exclusive chain
+  // (`c_parts[0] -> a_parts[0]`) still succeeds after rejecting conflicts.
+  EXPECT_THAT(tc.Legalize({
+                  {{tc.a_parts[0]}, tc.small[0]},
+                  {{tc.small[1]}, tc.a_parts[0]},
+                  {{tc.small[0]}, tc.a_parts[1]},
+                  {{tc.small[0]}, tc.a_parts[0]},
+                  {{tc.a_parts[1]}, tc.a_parts[2]},
+                  {{tc.c_parts[0]}, tc.a_parts[0]},
+              }),
+              IsOkAndHolds(Pair(FoldsMatch({{{tc.a_parts[0]}, tc.small[0]},
+                                            {{tc.c_parts[0]}, tc.a_parts[0]}}),
+                                true)));
+  EXPECT_THAT(tc.Legalize({
+                  {{tc.small[0]}, tc.a_parts[0]},
+                  {{tc.a_parts[0]}, tc.small[1]},
+                  {{tc.a_parts[0]}, tc.c_parts[0]},
+              }),
+              IsOkAndHolds(Pair(FoldsMatch({{{tc.small[0]}, tc.a_parts[0]},
+                                            {{tc.a_parts[0]}, tc.c_parts[0]}}),
+                                true)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeDropsChainedSourceConflictingWithSiblingSource) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+
+  // Folding `b_parts[0]` and `c_parts[0]` into `a_parts[0]` would connect
+  // foldings on `small[0]` and `small[1]`, which are not mutually exclusive,
+  // and so a source must be dropped to avoid this connection.
+  EXPECT_THAT(tc.Legalize({
+                  {{tc.small[0]}, tc.b_parts[0]},
+                  {{tc.small[1]}, tc.c_parts[0]},
+                  {{tc.b_parts[0], tc.c_parts[0]}, tc.a_parts[0]},
+              }),
+              IsOkAndHolds(Pair(FoldsMatch({
+                                    {{tc.small[0]}, tc.b_parts[0]},
+                                    {{tc.small[1]}, tc.c_parts[0]},
+                                    {{tc.b_parts[0]}, tc.a_parts[0]},
+                                }),
+                                true)));
+
+  // Distinct parts of a decomposed node cannot share into the same destination.
+  EXPECT_THAT(
+      tc.Legalize({{{tc.a_parts[0], tc.a_parts[1]}, tc.small[0]}}),
+      IsOkAndHolds(Pair(FoldsMatch({{{tc.a_parts[0]}, tc.small[0]}}), true)));
+}
+
+TEST_F(ResourceSharingPassTest, LegalizeDropsChainedDecompositionConflict) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+
+  // Bridging `small[0] -> b_parts[0]` and `c_parts[0] -> small[1]` via
+  // `b_parts[0] -> c_parts[0]` must drop the bridge fold to avoid connecting
+  // `small[0]` and `small[1]`.
+  EXPECT_THAT(tc.Legalize({
+                  {{tc.small[0]}, tc.b_parts[0]},
+                  {{tc.c_parts[0]}, tc.small[1]},
+                  {{tc.b_parts[0]}, tc.c_parts[0]},
+              }),
+              IsOkAndHolds(Pair(FoldsMatch({
+                                    {{tc.small[0]}, tc.b_parts[0]},
+                                    {{tc.c_parts[0]}, tc.small[1]},
+                                }),
+                                true)));
+
+  // Bridging two valid groups (`{small[0], b_parts[0]}` and
+  // `{c_parts[0], a_parts[0]}`) succeeds, then drops the last fold because
+  // `small[0]` and `small[1]` are not mutually exclusive.
+  EXPECT_THAT(tc.Legalize({
+                  {{tc.small[0]}, tc.b_parts[0]},
+                  {{tc.c_parts[0]}, tc.a_parts[0]},
+                  {{tc.b_parts[0]}, tc.c_parts[0]},
+                  {{tc.a_parts[0]}, tc.small[1]},
+              }),
+              IsOkAndHolds(Pair(FoldsMatch({
+                                    {{tc.small[0]}, tc.b_parts[0]},
+                                    {{tc.c_parts[0]}, tc.a_parts[0]},
+                                    {{tc.b_parts[0]}, tc.c_parts[0]},
+                                }),
+                                true)));
+}
+
+TEST_F(ResourceSharingPassTest, LegalizePreventsCyclesWithDecomposedNodes) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  Type* u2 = p->GetBitsType(2);
+  BValue x = fb.Param("x", u2);
+  BValue a0 = fb.Param("a0", p->GetBitsType(4));
+  BValue mul_x_val = fb.UMul(x, x, /*result_width=*/4);
+  BValue big_a = fb.UMul(mul_x_val, a0, /*result_width=*/8);
+  BValue b_val = fb.UMul(fb.BitSlice(big_a, 0, 2), x, /*result_width=*/4);
+  BValue c_val = fb.UMul(x, x, /*result_width=*/4);
+  BValue c_add_val = fb.Add(fb.ZeroExtend(c_val, 8), fb.ZeroExtend(x, 8));
+  BValue d_val = fb.UMul(fb.BitSlice(c_add_val, 0, 2), x, /*result_width=*/4);
+  BValue e_val = fb.UMul(x, x, /*result_width=*/4);
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Function * f, fb.BuildWithReturnValue(fb.Select(fb.Param("cond", u2),
+                                                      {b_val, d_val}, e_val)));
+
+  NodeBackwardDependencyAnalysis nda;
+  XLS_ASSERT_OK(nda.Attach(f));
+  XLS_ASSERT_OK_AND_ASSIGN(std::vector<CompositionPart> a_parts,
+                           DecomposeParts(big_a.node(), Op::kUMul));
+  ASSERT_GE(a_parts.size(), 2);
+  CompositionPart a_add_comp = a_parts[0];
+  a_add_comp.part = a_parts[0].mapping->dst();
+  ASSERT_EQ(a_add_comp.part->op(), Op::kAdd);
+
+  NodeVisibility mul_x{.node = mul_x_val.node()};
+  NodeVisibility a_part0{.node = big_a.node(), .composition = a_parts[0]};
+  NodeVisibility a_part1{.node = big_a.node(), .composition = a_parts[1]};
+  NodeVisibility a_add{.node = big_a.node(),
+                       .composition = std::move(a_add_comp)};
+  NodeVisibility b{.node = b_val.node()};
+  NodeVisibility c{.node = c_val.node()};
+  NodeVisibility c_add{.node = c_add_val.node()};
+  NodeVisibility d{.node = d_val.node()};
+  NodeVisibility e{.node = e_val.node()};
+  absl::btree_set<ResourceSharingPass::MutuallyExclPair> mutual_exclusivity = {
+      {mul_x.node, c.node},       {mul_x.node, d.node},
+      {mul_x.node, e.node},       {a_part0.node, c.node},
+      {a_part0.node, c_add.node}, {a_part0.node, d.node},
+      {a_part0.node, e.node},     {b.node, c.node},
+      {b.node, d.node},           {b.node, e.node},
+      {c.node, e.node},           {d.node, e.node},
+  };
+  auto legalize = [&](absl::Span<const NaryFoldSpec> specs) {
+    return LegalizeFolds(specs, mutual_exclusivity, nda);
+  };
+
+  // `a_part0 -> d` makes `b` depend on `c`, so folding sibling `b` alongside
+  // `c` into `e` creates a cycle and drops `b`.
+  EXPECT_THAT(legalize({{{a_part0}, d}, {{c, b}, e}}),
+              IsOkAndHolds(Pair(FoldsMatch({{{a_part0}, d}, {{c}, e}}), true)));
+
+  // A chain into a decomposed node via `mul_x -> big_a` with multiple folded
+  // parts; folding `a_part1 -> c` makes `d` depend on `mul_x`, rejecting
+  // `d -> mul_x`.
+  EXPECT_THAT(
+      legalize({{{a_part0}, e}, {{a_part1}, c}, {{d}, mul_x}}),
+      IsOkAndHolds(Pair(FoldsMatch({{{a_part0}, e}, {{a_part1}, c}}), true)));
+
+  // Parallel independent parts of `big_a` can fold into dependent `c -> d`.
+  EXPECT_THAT(
+      legalize({{{a_part0}, d}, {{a_part1}, c}}),
+      IsOkAndHolds(Pair(FoldsMatch({{{a_part0}, d}, {{a_part1}, c}}), false)));
+
+  // Cycle across intra-decomposition parts and original IR in either order.
+  EXPECT_THAT(legalize({{{a_add}, c_add}, {{d}, a_part0}}),
+              IsOkAndHolds(Pair(FoldsMatch({{{a_add}, c_add}}), true)));
+  EXPECT_THAT(legalize({{{d}, a_part0}, {{a_add}, c_add}}),
+              IsOkAndHolds(Pair(FoldsMatch({{{d}, a_part0}}), true)));
+
+  // Multi hop cycle when trying to fold `e` and `d`
+  EXPECT_THAT(legalize({{{a_part0}, e}, {{b}, c}, {{e}, d}}),
+              IsOkAndHolds(Pair(FoldsMatch({{{a_part0}, e}, {{b}, c}}), true)));
+
+  // Multi hop cycle when trying to fold `e` and `a_part`
+  EXPECT_THAT(legalize({{{b}, c}, {{d}, e}, {{e}, a_part0}}),
+              IsOkAndHolds(Pair(FoldsMatch({{{b}, c}, {{d}, e}}), true)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeBinaryFoldingActionsGroupsByDecomposedPartAndSortsByPartArea) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/3,
+                                 Op::kSMul));
+
+  // For the bit width mock area estimator:
+  //   {b_parts[1], a_parts[3]} -> small[1]  has part area: 4+4+4 = 12
+  //   {small[0], c_parts[0]} -> a_parts[2]  has part area: 4+4+4 = 12
+  //   {small[2]} -> a_parts[0]              has part area: 4+4   = 8
+  //   {b_parts[2]} -> a_parts[1]            has part area: 4+4   = 8
+  BitWidthMockAreaEstimator area_estimator;
+  XLS_ASSERT_OK_AND_ASSIGN((auto [legalized, modified]),
+                           tc.LegalizeBinary(
+                               {
+                                   {tc.b_parts[2], tc.a_parts[1]},
+                                   {tc.small[2], tc.a_parts[0]},
+                                   {tc.b_parts[1], tc.small[1]},
+                                   {tc.a_parts[3], tc.small[1]},
+                                   {tc.small[0], tc.a_parts[2]},
+                                   {tc.c_parts[0], tc.a_parts[2]},
+                               },
+                               area_estimator));
+  EXPECT_FALSE(modified);
+  EXPECT_THAT(legalized, FoldsMatch({
+                             {{tc.b_parts[1], tc.a_parts[3]}, tc.small[1]},
+                             {{tc.small[0], tc.c_parts[0]}, tc.a_parts[2]},
+                             {{tc.small[2]}, tc.a_parts[0]},
+                             {{tc.b_parts[2]}, tc.a_parts[1]},
+                         }));
+
+  ScopedVerifyEquivalence sve(tc.f);
+  EXPECT_THAT(ResourceSharingPass::PerformFoldingActions(tc.f, tc.visibility,
+                                                         legalized),
+              IsOkAndHolds(SizeIs(4)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeBinaryFoldingActionsDeterministicAcrossDistinctDecompositions) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+
+  // Confirm `a_parts[0]` (composition_id=0) and `alt_a_part` (composition_id=1)
+  // come from distinct decompositions of `big_a` with identical part IDs.
+  // Legalization must keep them separate and break ties by composition_id even
+  // when the higher composition_id appears first.
+  ASSERT_EQ(tc.a_parts[0].composition->part->id(),
+            tc.alt_a_part.composition->part->id());
+
+  BitWidthMockAreaEstimator area_estimator;
+  EXPECT_THAT(
+      tc.LegalizeBinary(
+          {
+              {tc.small[1], tc.alt_a_part},
+              {tc.small[0], tc.a_parts[0]},
+          },
+          area_estimator),
+      IsOkAndHolds(Pair(FoldsMatch({{{tc.small[0]}, tc.a_parts[0]}}), true)));
+}
+
+TEST_F(ResourceSharingPassTest,
+       LegalizeBinaryAndSelectFoldingActionsRejectInvalidCompositionIds) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/2));
+  BitWidthMockAreaEstimator area_estimator;
+
+  NodeVisibility unassigned_part = tc.a_parts[0];
+  unassigned_part.composition->composition_id =
+      CompositionPart::kUnassignedCompositionId;
+  const std::vector<std::pair<NodeVisibility, NodeVisibility>> unassigned = {
+      {tc.small[0], unassigned_part}};
+  EXPECT_THAT(
+      tc.LegalizeBinary(unassigned, area_estimator),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("unassigned")));
+  EXPECT_THAT(
+      tc.SelectFolds(unassigned),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("unassigned")));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardPrunesCoupledGroupBelowMinAreaWithPositiveMargins) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/4));
+  // Each fold saves 11.0 and each decomposition has 24.0 overhead: both
+  // decompositions have 3 incident folds (margin +9.0 >= 0), but the shared
+  // bridge fold gives combined net savings 55.0 - 48.0 = 7.0 < 8.0.
+  ResourceSharingPass pass(ResourceSharingPass::ProfitabilityGuard::kInDegree,
+                           /*min_area_savings=*/8.0);
+  EXPECT_THAT(tc.SelectFolds(
+                  {
+                      {tc.small[0], tc.a_parts[0]},
+                      {tc.small[1], tc.a_parts[1]},
+                      {tc.b_parts[0], tc.a_parts[2]},
+                      {tc.small[2], tc.b_parts[1]},
+                      {tc.small[3], tc.b_parts[2]},
+                  },
+                  pass),
+              IsOkAndHolds(IsEmpty()));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardAccountsForSharedDecomposedOverhead) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/4));
+
+  // One or two `small[i] -> a_parts[i]` folds don't cover `big_a` decomposition
+  // overhead, so direct `small[0] -> big_a` wins instead.
+  EXPECT_THAT(tc.SelectFolds({{tc.small[0], tc.a_parts[0]}}),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(tc.SelectFolds({
+                  {tc.small[0], tc.a_parts[0]},
+                  {tc.small[1], tc.a_parts[1]},
+                  {tc.small[0], tc.big_a},
+              }),
+              IsOkAndHolds(FoldsMatch({{{tc.small[0]}, tc.big_a}})));
+
+  // Distinct parts of `big_a` targeting `small[0]` cannot fold simultaneously,
+  // nor does any one on its own cover the decomposition overhead.
+  EXPECT_THAT(tc.SelectFolds({
+                  {tc.a_parts[0], tc.small[0]},
+                  {tc.a_parts[1], tc.small[0]},
+                  {tc.a_parts[2], tc.small[0]},
+              }),
+              IsOkAndHolds(IsEmpty()));
+
+  // Four decomposed source folds share `big_a`'s overhead symmetrically.
+  EXPECT_THAT(tc.SelectFolds({
+                  {tc.a_parts[0], tc.small[0]},
+                  {tc.a_parts[1], tc.small[1]},
+                  {tc.a_parts[2], tc.small[2]},
+                  {tc.a_parts[3], tc.small[3]},
+              }),
+              IsOkAndHolds(FoldsMatch({
+                  {{tc.a_parts[0]}, tc.small[0]},
+                  {{tc.a_parts[1]}, tc.small[1]},
+                  {{tc.a_parts[2]}, tc.small[2]},
+                  {{tc.a_parts[3]}, tc.small[3]},
+              })));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardRanksDecomposedGroupsAndUnblocksConflictingFolds) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/7));
+  // `big_b` (4 legal folds) outranks `big_a` (5 raw edges, 3 legal folds) and
+  // takes `small[0..3]`. `big_a`'s remaining `small[4] -> a_parts[2]` would
+  // block `small[4]` from folding into `big_c`, leaving `big_c` with 2 folds
+  // which doesn't cover decomp overhead. Pruning `big_a` first should prevent
+  // this suboptimal decision, unblocking `big_c` folds.
+  EXPECT_THAT(tc.SelectFolds({
+                  {tc.small[0], tc.a_parts[0]},
+                  // illegal, overlapping destination tc.a_parts[0] with above:
+                  {tc.small[2], tc.a_parts[0]},
+                  {tc.small[1], tc.a_parts[1]},
+                  {tc.small[4], tc.a_parts[2]},
+                  // illegal, overlapping source tc.small[0] with above:
+                  {tc.small[0], tc.a_parts[3]},
+                  {tc.small[0], tc.b_parts[0]},
+                  {tc.small[1], tc.b_parts[1]},
+                  {tc.small[2], tc.b_parts[2]},
+                  {tc.small[3], tc.b_parts[3]},
+                  {tc.small[4], tc.c_parts[0]},
+                  {tc.small[5], tc.c_parts[1]},
+                  {tc.small[6], tc.c_parts[2]},
+              }),
+              IsOkAndHolds(FoldsMatch({
+                  {{tc.small[0]}, tc.b_parts[0]},
+                  {{tc.small[1]}, tc.b_parts[1]},
+                  {{tc.small[2]}, tc.b_parts[2]},
+                  {{tc.small[3]}, tc.b_parts[3]},
+                  {{tc.small[4]}, tc.c_parts[0]},
+                  {{tc.small[5]}, tc.c_parts[1]},
+                  {{tc.small[6]}, tc.c_parts[2]},
+              })));
+
+  // Ranking uses net savings (`area_saved - overhead`), not raw fold savings:
+  // `big_c`, 3 folds and one decomp, outranks group `{big_a, big_b}`, 5 folds
+  // and 2 decomps, despite lower raw savings if you ignored overhead.
+  EXPECT_THAT(tc.SelectFolds({
+                  {tc.small[0], tc.a_parts[0]},
+                  {tc.small[1], tc.a_parts[1]},
+                  {tc.b_parts[0], tc.a_parts[2]},
+                  {tc.small[2], tc.b_parts[1]},
+                  {tc.small[3], tc.b_parts[2]},
+                  {tc.small[0], tc.c_parts[0]},
+                  {tc.small[1], tc.c_parts[1]},
+                  {tc.small[2], tc.c_parts[2]},
+              }),
+              IsOkAndHolds(FoldsMatch({
+                  {{tc.small[0]}, tc.c_parts[0]},
+                  {{tc.small[1]}, tc.c_parts[1]},
+                  {{tc.small[2]}, tc.c_parts[2]},
+              })));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardRefundsDroppedDecompBudgetAndKeepsProfitableSubset) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+  auto pass_with_budget = [](uint64_t budget) {
+    return ResourceSharingPass(
+        ResourceSharingPass::ProfitabilityGuard::kInDegree,
+        DecomposedMulSetup::kMinAreaSavings,
+        ResourceSharingPass::kDefaultMaxDelaySpreadSquared,
+        /*max_delay_increase=*/budget);
+  };
+
+  // Budget of 1 fits only 1 of `big_a`'s 4 folds (`delay_increase = 1` each),
+  // failing overhead; dropping `big_a` should allow for `small[0] -> big_b`.
+  EXPECT_THAT(tc.SelectFolds(
+                  {
+                      {tc.small[0], tc.a_parts[0]},
+                      {tc.small[1], tc.a_parts[1]},
+                      {tc.small[2], tc.a_parts[2]},
+                      {tc.small[3], tc.a_parts[3]},
+                      {tc.small[0], tc.big_b},
+                  },
+                  pass_with_budget(/*budget=*/1)),
+              IsOkAndHolds(FoldsMatch({{{tc.small[0]}, tc.big_b}})));
+
+  // Budget of 3 fits 3 of 4 `big_a` folds, which covers overhead, and exhausts
+  // the budget, leaving none for `small[4] -> big_b`.
+  EXPECT_THAT(tc.SelectFolds(
+                  {
+                      {tc.small[0], tc.a_parts[0]},
+                      {tc.small[1], tc.a_parts[1]},
+                      {tc.small[2], tc.a_parts[2]},
+                      {tc.small[3], tc.a_parts[3]},
+                      {tc.small[4], tc.big_b},
+                  },
+                  pass_with_budget(/*budget=*/3)),
+              IsOkAndHolds(FoldsMatch({
+                  {{tc.small[0]}, tc.a_parts[0]},
+                  {{tc.small[1]}, tc.a_parts[1]},
+                  {{tc.small[2]}, tc.a_parts[2]},
+              })));
+
+  // Budget of 4 cuts `small[4] -> b_parts[2]` from group `{big_a, big_b}`
+  // (`b_parts[0] -> a_parts[3]` has delay 0), leaving `big_b` below overhead.
+  // Only `big_b` is pruned, keeping `big_a`, budget 3, and unblocking
+  // `small[3] -> big_c` in the remaining budget of 1.
+  EXPECT_THAT(tc.SelectFolds(
+                  {
+                      {tc.small[0], tc.a_parts[0]},
+                      {tc.small[1], tc.a_parts[1]},
+                      {tc.small[2], tc.a_parts[2]},
+                      {tc.b_parts[0], tc.a_parts[3]},
+                      {tc.small[3], tc.b_parts[1]},
+                      {tc.small[4], tc.b_parts[2]},
+                      {tc.small[3], tc.big_c},
+                  },
+                  pass_with_budget(/*budget=*/4)),
+              IsOkAndHolds(FoldsMatch({
+                  {{tc.small[0]}, tc.a_parts[0]},
+                  {{tc.small[1]}, tc.a_parts[1]},
+                  {{tc.small[2]}, tc.a_parts[2]},
+                  {{tc.small[3]}, tc.big_c},
+              })));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardPrunesAndResplitsCoupledDecompositions) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/6));
+
+  // `big_b`'s two bridge folds don't cover overhead and are pruned, splitting
+  // the remaining 6 folds into two components on `big_a` and `big_c`.
+  const std::vector<std::pair<NodeVisibility, NodeVisibility>> edges = {
+      {tc.small[0], tc.a_parts[0]},   {tc.small[1], tc.a_parts[1]},
+      {tc.small[2], tc.a_parts[2]},   {tc.b_parts[0], tc.a_parts[3]},
+      {tc.b_parts[1], tc.c_parts[3]}, {tc.small[3], tc.c_parts[0]},
+      {tc.small[4], tc.c_parts[1]},   {tc.small[5], tc.c_parts[2]},
+  };
+  EXPECT_THAT(tc.SelectFolds(edges), IsOkAndHolds(FoldsMatch({
+                                         {{tc.small[0]}, tc.a_parts[0]},
+                                         {{tc.small[1]}, tc.a_parts[1]},
+                                         {{tc.small[2]}, tc.a_parts[2]},
+                                         {{tc.small[3]}, tc.c_parts[0]},
+                                         {{tc.small[4]}, tc.c_parts[1]},
+                                         {{tc.small[5]}, tc.c_parts[2]},
+                                     })));
+
+  // Each split component must meet `min_area_savings` independently, which if
+  // they do not results in no foldings.
+  EXPECT_THAT(tc.SelectFolds(
+                  edges, ResourceSharingPass(
+                             ResourceSharingPass::ProfitabilityGuard::kInDegree,
+                             /*min_area_savings=*/10.0)),
+              IsOkAndHolds(IsEmpty()));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardBatchesDecomposedPartsSeparately) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/16));
+
+  // More mutually incompatible `small[0..10] -> a_parts[0]` edges than the
+  // max batches limit should not disqualify subsequent `small[11..]` parts
+  // targeting `a_parts` and `c_parts` from being selected.
+  std::vector<std::pair<NodeVisibility, NodeVisibility>> edges;
+  for (int i = 0; i < 11; ++i) {
+    edges.emplace_back(tc.small[i], tc.a_parts[0]);
+  }
+  edges.emplace_back(tc.small[11], tc.a_parts[1]);
+  edges.emplace_back(tc.small[12], tc.a_parts[2]);
+  edges.emplace_back(tc.small[13], tc.a_parts[3]);
+  edges.emplace_back(tc.c_parts[0], tc.a_parts[0]);
+  edges.emplace_back(tc.small[14], tc.c_parts[1]);
+  edges.emplace_back(tc.small[15], tc.c_parts[2]);
+
+  EXPECT_THAT(tc.SelectFolds(edges),
+              IsOkAndHolds(FoldsMatch({
+                  {{tc.small[0], tc.c_parts[0]}, tc.a_parts[0]},
+                  {{tc.small[11]}, tc.a_parts[1]},
+                  {{tc.small[12]}, tc.a_parts[2]},
+                  {{tc.small[13]}, tc.a_parts[3]},
+                  {{tc.small[14]}, tc.c_parts[1]},
+                  {{tc.small[15]}, tc.c_parts[2]},
+              })));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardAlwaysModeBatchesCompetingDecomposedFoldsSeparately) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      DecomposedMulSetup tc,
+      DecomposedMulSetup::Create(p.get(), TestName(), /*num_small=*/2));
+  ResourceSharingPass always_pass(
+      ResourceSharingPass::ProfitabilityGuard::kAlways);
+
+  // Competing folds across decomposed parts and undecomposed `big_a` are
+  // batched per target so `{small[0], c_parts[0]} -> a_parts[1]` wins over
+  // `{small[0]} -> a_parts[0]` and `{small[0], small[1]} -> big_a`, leaving
+  // `a_parts[0]` for `{small[1]} -> a_parts[0]`.
+  EXPECT_THAT(tc.SelectFolds(
+                  {
+                      {tc.small[0], tc.a_parts[0]},
+                      {tc.small[0], tc.a_parts[1]},
+                      {tc.small[0], tc.big_a},
+                      {tc.c_parts[0], tc.a_parts[1]},
+                      {tc.small[1], tc.a_parts[0]},
+                      {tc.small[1], tc.big_a},
+                  },
+                  always_pass),
+              IsOkAndHolds(FoldsMatch({
+                  {{tc.small[0], tc.c_parts[0]}, tc.a_parts[1]},
+                  {{tc.small[1]}, tc.a_parts[0]},
+              })));
+}
+
+TEST_F(ResourceSharingPassTest,
+       ProfitabilityGuardCliquesAndRandomModesGroupByDecomposedTargetPart) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+
+  // kCliques chooses a fold in one direction for each distinct part of `big_a`.
+  ResourceSharingPass cliques_pass(
+      ResourceSharingPass::ProfitabilityGuard::kCliques);
+  EXPECT_THAT(tc.SelectFolds(
+                  {
+                      {tc.small[0], tc.a_parts[0]},
+                      {tc.a_parts[0], tc.small[0]},
+                      {tc.small[1], tc.a_parts[1]},
+                      {tc.a_parts[1], tc.small[1]},
+                  },
+                  cliques_pass),
+              IsOkAndHolds(UnorderedElementsAre(
+                  AnyOf(FoldMatches({{tc.small[0]}, tc.a_parts[0]}),
+                        FoldMatches({{tc.a_parts[0]}, tc.small[0]})),
+                  AnyOf(FoldMatches({{tc.small[1]}, tc.a_parts[1]}),
+                        FoldMatches({{tc.a_parts[1]}, tc.small[1]})))));
+
+  // kRandom selects at least one fold targeting `big_a`.
+  std::vector<std::pair<NodeVisibility, NodeVisibility>> edges;
+  for (const NodeVisibility& s : tc.small) {
+    for (const NodeVisibility& part : tc.a_parts) {
+      edges.emplace_back(s, part);
+    }
+  }
+  ResourceSharingPass random_pass(
+      ResourceSharingPass::ProfitabilityGuard::kRandom);
+  EXPECT_THAT(
+      tc.SelectFolds(edges, random_pass),
+      IsOkAndHolds(AllOf(
+          Not(IsEmpty()),
+          Each(Pointee(AllOf(
+              Property(&NaryFoldingAction::GetTo, Eq(tc.big_a.node)),
+              Property(&NaryFoldingAction::to_composition, Optional(_))))))));
+}
+
+TEST_F(ResourceSharingPassTest,
+       SortFoldingActionsTieBreaksOnDecomposedPartIds) {
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(DecomposedMulSetup tc,
+                           DecomposedMulSetup::Create(p.get(), TestName()));
+  XLS_ASSERT_OK_AND_ASSIGN(const DelayEstimator* delay_estimator,
+                           GetDelayEstimator("unit"));
+  CriticalPathDelayAnalysis delay_analysis(delay_estimator);
+  XLS_ASSERT_OK(delay_analysis.Attach(tc.f));
+
+  // Folds with equal area and delay tie break by (composition_id, part_id).
+  // Since `alt_a_part` has a smaller `part_id` than `a_parts[1]` but a higher
+  // `composition_id`, it should come last.
+  auto mk_fold = [](const NodeVisibility& src, const NodeVisibility& dst) {
+    return std::make_unique<NaryFoldingAction>(
+        std::vector<NodeVisibility>{src}, dst.node, dst.edges,
+        /*area_saved=*/10.0, ResourceSharingPass::NodeToMappings{},
+        dst.composition);
+  };
+  auto dst_actions = make_unique_vector<NaryFoldingAction>(
+      mk_fold(tc.small[0], tc.alt_a_part), mk_fold(tc.small[0], tc.a_parts[1]),
+      mk_fold(tc.small[0], tc.big_a), mk_fold(tc.small[0], tc.a_parts[0]));
+  TimingAnalysis ta_dst(dst_actions, delay_analysis);
+  SortFoldingActionsInDescendingOrderOfTheirAreaSavings(dst_actions, ta_dst);
+  EXPECT_THAT(dst_actions, FoldsMatch({
+                               {{tc.small[0]}, tc.big_a},
+                               {{tc.small[0]}, tc.a_parts[0]},
+                               {{tc.small[0]}, tc.a_parts[1]},
+                               {{tc.small[0]}, tc.alt_a_part},
+                           }));
+
+  auto src_actions = make_unique_vector<NaryFoldingAction>(
+      mk_fold(tc.alt_a_part, tc.small[0]), mk_fold(tc.a_parts[1], tc.small[0]),
+      mk_fold(tc.big_a, tc.small[0]), mk_fold(tc.a_parts[0], tc.small[0]));
+  TimingAnalysis ta_src(src_actions, delay_analysis);
+  SortFoldingActionsInDescendingOrderOfTheirAreaSavings(src_actions, ta_src);
+  EXPECT_THAT(src_actions, FoldsMatch({
+                               {{tc.big_a}, tc.small[0]},
+                               {{tc.a_parts[0]}, tc.small[0]},
+                               {{tc.a_parts[1]}, tc.small[0]},
+                               {{tc.alt_a_part}, tc.small[0]},
+                           }));
 }
 
 void IrFuzzResourceSharing(FuzzPackageWithArgs fuzz_package_with_args) {

@@ -17,7 +17,7 @@ load("@protobuf//bazel:proto_library.bzl", "proto_library")
 load("@protobuf//bazel:py_proto_library.bzl", "py_proto_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("//xls/build_rules:py_oss_defs.bzl", "pytype_strict_contrib_test")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -87,7 +87,7 @@ cc_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "documentation_test",
     timeout = "long",
     srcs = ["documentation_test.py"],
@@ -107,14 +107,20 @@ pytype_strict_contrib_test(
 
 cc_library(
     name = "testbench",
+    srcs = ["testbench.cc"],
     hdrs = ["testbench.h"],
     deps = [
-        ":testbench_thread",
+        "//xls/common:stopwatch",
+        "//xls/common:thread",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
     ],
 )
 
@@ -163,18 +169,6 @@ cc_test(
         ":testbench_builder_utils",
         "//xls/common:xls_gunit_main",
         "@googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "testbench_thread",
-    hdrs = ["testbench_thread.h"],
-    deps = [
-        "//xls/common:thread",
-        "//xls/ir",
-        "@abseil-cpp//absl/base:core_headers",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/synchronization",
     ],
 )
 
