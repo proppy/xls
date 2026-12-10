@@ -27,6 +27,9 @@ The following tools are packaged in the
     Buffer message instance and its accompanying schema into a DSLX module.
 -   [`dslx_ls`](tools.md#dslx-ls): Provides Language Server Protocol (LSP)
     support for DSLX.
+-   `lib/libxls.so` and `include/xls/public/c_api*.h`: Shared C API library
+    (with optimization passes and delay/area estimators) and public headers for
+    FFI bindings.
 <!-- LINT.ThenChange(../dist/BUILD) -->
 
 See the [tools listing](tools.md) page for additional tools buildable from

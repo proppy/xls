@@ -421,6 +421,18 @@ cc_test(
     ],
 )
 
+filegroup(
+    name = "c_api_headers",
+    srcs = [
+        "c_api.h",
+        "c_api_dslx.h",
+        "c_api_format_preference.h",
+        "c_api_ir_analysis.h",
+        "c_api_ir_builder.h",
+        "c_api_vast.h",
+    ],
+)
+
 # This allows export of all symbols that start with `xls_`
 filegroup(
     name = "exported_symbols_map",
