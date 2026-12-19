@@ -84,6 +84,7 @@ jobs:
 
       - name: Test delay/area estimator models, C API, codegen, and AOT compiler
         run: |
+          set +e
           bazel test -c opt --local_ram_resources=12288 --test_output=errors -- \
             //xls/codegen:maybe_materialize_fifos_pass_test \
             //xls/dslx/ir_convert:ir_converter_test \
@@ -95,7 +96,14 @@ jobs:
             //xls/jit:aot_compiler_test \
             //xls/jit:block_jit_test \
             //xls/public:c_api_test \
-            //xls/public:test_c_api_symbols
+            //xls/public:test_c_api_symbols 2>&1 | tee /tmp/bazel_test.log
+          rc=${PIPESTATUS[0]}
+          if [[ "${rc}" -ne 0 ]]; then
+            grep -E "FAILED|Actual:|Expected:|Error|error:|Failure|Check failed" /tmp/bazel_test.log | tail -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "${rc}"
+          fi
 
       - name: Build release archive
         run: |
