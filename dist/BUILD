@@ -13,7 +13,7 @@
 # limitations under the License.
 
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mklink", "strip_prefix")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load(":dist.bzl", "xls_release")
 
@@ -59,31 +59,11 @@ pkg_files(
     strip_prefix = strip_prefix.from_pkg(),
 )
 
-# Symlink lib/libxls.so -> ../libxls.so so both upstream root layout and
-# standard -Llib linker layout work without duplicating the shared library.
-pkg_mklink(
-    name = "libxls_lib",
-    link_name = "lib/libxls.so",
-    target = "../libxls.so",
-)
-
-pkg_files(
-    name = "libxls_headers",
-    srcs = [
-        "//xls/public:c_api_headers",
-    ],
-    # use forward `/` to prevent copybara transformation.
-    prefix = "/include/xls/public",
-    strip_prefix = strip_prefix.from_pkg(),
-)
-
 # LINT.IfChange
 pkg_tar(
     name = "xls_dist_tar",
     srcs = [
         "THIRD_PARTY_NOTICES.txt",
-        ":libxls_headers",
-        ":libxls_lib",
         ":xls_stdlib_dslx",
         "//:LICENSE",
         "//xls/dev_tools:check_ir_equivalence_main",

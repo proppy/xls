@@ -28,11 +28,9 @@ The following tools and libraries are packaged in the
     Buffer message instance and its accompanying schema into a DSLX module.
 -   [`dslx_ls`](tools.md#dslx-ls): Provides Language Server Protocol (LSP)
     support for DSLX.
--   `libxls.so` (with `lib/libxls.so` symlink and
-    `include/xls/public/c_api*.h` headers): Shared library exposing the XLS C
-    API (IR parsing, optimization, scheduling/codegen, JIT, DSLX, and VAST).
-    The C API is not ABI-stable; match declarations against the same release
-    commit.
+-   `libxls.so`: Shared library exposing the XLS C API (IR parsing,
+    optimization, scheduling/codegen, JIT, DSLX, and VAST). The C API is not
+    ABI-stable; match declarations against the same release commit.
 
 <!-- LINT.ThenChange(../dist/BUILD) -->
 

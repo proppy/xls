@@ -109,16 +109,6 @@ jobs:
           [[ -f LICENSE ]]
           [[ -f THIRD_PARTY_NOTICES.txt ]]
           [[ -f libxls.so ]]
-          [[ -L lib/libxls.so && -f lib/libxls.so ]]
-          for header in \
-            c_api.h \
-            c_api_dslx.h \
-            c_api_format_preference.h \
-            c_api_ir_analysis.h \
-            c_api_ir_builder.h \
-            c_api_vast.h; do
-            [[ -f "include/xls/public/${header}" ]]
-          done
           for tool in \
             interpreter_main \
             ir_converter_main \
@@ -150,61 +140,99 @@ jobs:
       - name: Smoke test libxls C API
         run: |
           cd "xls-${VERSION}-${RUNNER_OS@L}-${RUNNER_ARCH@L}/"
-          cat << 'EOF' > /tmp/libxls_smoke.cc
-          #include <cstdio>
-          #include "xls/public/c_api.h"
-
-          int main(int argc, char* argv[]) {
-            xls_init_xls("libxls_smoke", argc, argv);
-            const char* dslx = "fn add1(x: u32) -> u32 { x + u32:1 }\n";
-            char* error = nullptr;
-            char* ir = nullptr;
-            if (!xls_convert_dslx_to_ir(dslx, "smoke.x", "smoke",
-                                        "xls/dslx/stdlib", nullptr, 0,
-                                        &error, &ir)) {
-              std::fprintf(stderr, "convert failed: %s\n",
-                           error ? error : "unknown");
-              xls_c_str_free(error);
-              return 1;
-            }
-            char* opt_ir = nullptr;
-            if (!xls_optimize_ir(ir, "__smoke__add1", &error, &opt_ir)) {
-              std::fprintf(stderr, "optimize failed: %s\n",
-                           error ? error : "unknown");
-              xls_c_str_free(error);
-              xls_c_str_free(ir);
-              return 1;
-            }
-            xls_c_str_free(opt_ir);
-            const char* const kFlagsList[] = {
-                "top: \"__smoke__add1\" delay_model: \"gf180mcu_5v0\" area_model: \"gf180mcu_5v0\"",
-                "top: \"__smoke__add1\" delay_model: \"gf180mcu_3v3\" area_model: \"gf180mcu_3v3\"",
-            };
-            for (const char* flags : kFlagsList) {
-              char* opt_flags_ir = nullptr;
-              if (!xls_optimize_ir_with_flags(ir, flags, &error,
-                                              &opt_flags_ir)) {
-                std::fprintf(stderr, "optimize_with_flags failed: %s\n",
-                             error ? error : "unknown");
-                xls_c_str_free(error);
-                xls_c_str_free(ir);
-                return 1;
-              }
-              std::printf("%s\n", opt_flags_ir);
-              xls_c_str_free(opt_flags_ir);
-            }
-            xls_c_str_free(ir);
-            return 0;
-          }
-          EOF
-          g++ -std=c++17 -Iinclude /tmp/libxls_smoke.cc -Llib -lxls -Wl,-rpath,"${PWD}/lib" -o /tmp/libxls_smoke
-          /tmp/libxls_smoke
           python3 - <<'EOF'
           import ctypes
-          for p in ("./libxls.so", "./lib/libxls.so"):
-            lib = ctypes.CDLL(p)
-            assert hasattr(lib, "xls_optimize_ir")
-            assert hasattr(lib, "xls_optimize_ir_with_flags")
+
+          lib = ctypes.CDLL("./libxls.so")
+          lib.xls_init_xls.argtypes = [
+              ctypes.c_char_p,
+              ctypes.c_int,
+              ctypes.POINTER(ctypes.c_char_p),
+          ]
+          lib.xls_init_xls.restype = None
+          lib.xls_c_str_free.argtypes = [ctypes.c_void_p]
+          lib.xls_c_str_free.restype = None
+          lib.xls_convert_dslx_to_ir.argtypes = [
+              ctypes.c_char_p,
+              ctypes.c_char_p,
+              ctypes.c_char_p,
+              ctypes.c_char_p,
+              ctypes.POINTER(ctypes.c_char_p),
+              ctypes.c_size_t,
+              ctypes.POINTER(ctypes.c_void_p),
+              ctypes.POINTER(ctypes.c_void_p),
+          ]
+          lib.xls_convert_dslx_to_ir.restype = ctypes.c_bool
+          lib.xls_optimize_ir.argtypes = [
+              ctypes.c_char_p,
+              ctypes.c_char_p,
+              ctypes.POINTER(ctypes.c_void_p),
+              ctypes.POINTER(ctypes.c_void_p),
+          ]
+          lib.xls_optimize_ir.restype = ctypes.c_bool
+          lib.xls_optimize_ir_with_flags.argtypes = [
+              ctypes.c_char_p,
+              ctypes.c_char_p,
+              ctypes.POINTER(ctypes.c_void_p),
+              ctypes.POINTER(ctypes.c_void_p),
+          ]
+          lib.xls_optimize_ir_with_flags.restype = ctypes.c_bool
+
+          argv = (ctypes.c_char_p * 2)(b"libxls_smoke", None)
+          lib.xls_init_xls(b"libxls_smoke", 1, argv)
+
+          err = ctypes.c_void_p()
+          ir = ctypes.c_void_p()
+          dslx = b"fn add1(x: u32) -> u32 { x + u32:1 }\n"
+          if not lib.xls_convert_dslx_to_ir(
+              dslx,
+              b"smoke.x",
+              b"smoke",
+              b"xls/dslx/stdlib",
+              None,
+              0,
+              ctypes.byref(err),
+              ctypes.byref(ir),
+          ):
+            msg = ctypes.string_at(err).decode() if err.value else "unknown"
+            if err.value:
+              lib.xls_c_str_free(err)
+            raise SystemExit(f"convert failed: {msg}")
+
+          ir_bytes = ctypes.string_at(ir)
+          lib.xls_c_str_free(ir)
+
+          opt_ir = ctypes.c_void_p()
+          if not lib.xls_optimize_ir(
+              ir_bytes, b"__smoke__add1", ctypes.byref(err), ctypes.byref(opt_ir)
+          ):
+            msg = ctypes.string_at(err).decode() if err.value else "unknown"
+            if err.value:
+              lib.xls_c_str_free(err)
+            raise SystemExit(f"optimize failed: {msg}")
+          assert b"__smoke__add1" in ctypes.string_at(opt_ir)
+          lib.xls_c_str_free(opt_ir)
+
+          for model in (b"gf180mcu_5v0", b"gf180mcu_3v3"):
+            flags = (
+                b'top: "__smoke__add1" delay_model: "'
+                + model
+                + b'" area_model: "'
+                + model
+                + b'"'
+            )
+            opt_flags_ir = ctypes.c_void_p()
+            if not lib.xls_optimize_ir_with_flags(
+                ir_bytes, flags, ctypes.byref(err), ctypes.byref(opt_flags_ir)
+            ):
+              msg = ctypes.string_at(err).decode() if err.value else "unknown"
+              if err.value:
+                lib.xls_c_str_free(err)
+              raise SystemExit(f"optimize_with_flags ({model.decode()}) failed: {msg}")
+            out = ctypes.string_at(opt_flags_ir)
+            assert b"__smoke__add1" in out
+            print(out.decode())
+            lib.xls_c_str_free(opt_flags_ir)
           EOF
 
       - name: Generate release changelog
