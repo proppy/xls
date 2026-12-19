@@ -388,6 +388,52 @@ jobs:
           })();
           EOF
 
+          cat << 'EOF' > /tmp/counter.x
+          proc Counter {
+            out_ch: chan<u32> out;
+
+            init { u32:0 }
+
+            config(out_ch: chan<u32> out) {
+              (out_ch,)
+            }
+
+            next(count: u32) {
+              send(join(), out_ch, count);
+              count + u32:1
+            }
+          }
+          EOF
+          ./ir_converter_main --top=Counter /tmp/counter.x > /tmp/counter.ir
+          ./opt_main /tmp/counter.ir > /tmp/counter.opt.ir
+          ./codegen_main \
+            --generator=pipeline \
+            --pipeline_stages=1 \
+            --delay_model=unit \
+            --flop_inputs=false \
+            --flop_outputs=false \
+            --reset=rst \
+            --reset_active_low=false \
+            --reset_asynchronous=false \
+            --reset_data_path=false \
+            --output_block_ir_path=/tmp/counter.block.ir \
+            --output_verilog_path=/tmp/counter.v \
+            /tmp/counter.opt.ir
+          ./aot_compiler_main \
+            --input=/tmp/counter.block.ir \
+            --top_type=BLOCK \
+            --aot_target=wasm32 \
+            --output_object=/tmp/counter.block.wasm.o \
+            --output_textproto=/tmp/counter.block.wasm.textproto
+          cat /tmp/counter.block.wasm.textproto
+          BLK_SYM=$(sed -n 's/^[[:space:]]*function_symbol: "\(.*\)"/\1/p' /tmp/counter.block.wasm.textproto | head -n 1)
+          echo "Exported Wasm block symbol: ${BLK_SYM}"
+          [[ -n "${BLK_SYM}" ]]
+          wasm-ld --no-entry --export="${BLK_SYM}" -o /tmp/counter.block.wasm /tmp/counter.block.wasm.o
+          node "${GITHUB_WORKSPACE}/dist/test_wasm_block_counter.js" \
+            /tmp/counter.block.wasm \
+            /tmp/counter.block.wasm.textproto
+
       - name: Generate release changelog
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
