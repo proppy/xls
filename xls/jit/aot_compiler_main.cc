@@ -94,6 +94,10 @@ ABSL_FLAG(std::optional<std::string>, output_llvm_opt_ir, std::nullopt,
           "Path at which to write the output optimized llvm file.");
 ABSL_FLAG(std::optional<std::string>, output_asm, std::nullopt,
           "Path at which to write the output optimized llvm file.");
+ABSL_FLAG(std::optional<std::string>, output_inlined_block_ir, std::nullopt,
+          "Path at which to write the inlined block IR package actually "
+          "compiled into object code (useful for mapping "
+          "--include_observer_callbacks node IDs on multi-block designs).");
 ABSL_FLAG(int64_t, llvm_opt_level, xls::LlvmCompiler::kDefaultOptLevel,
           "The optimization level to use for the LLVM optimizer.");
 
@@ -320,6 +324,14 @@ absl::Status RealMain(const std::string& input_ir_path,
   }
   if (output_asm_path) {
     XLS_RETURN_IF_ERROR(SetFileContents(*output_asm_path, obs.asm_code()));
+  }
+  if (std::optional<std::string> output_inlined_block_ir_path =
+          absl::GetFlag(FLAGS_output_inlined_block_ir);
+      output_inlined_block_ir_path.has_value()) {
+    Package* compiled_package =
+        object_code->package ? object_code->package.get() : package.get();
+    XLS_RETURN_IF_ERROR(SetFileContents(*output_inlined_block_ir_path,
+                                        compiled_package->DumpIr()));
   }
 
   return absl::OkStatus();

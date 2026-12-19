@@ -38,8 +38,10 @@
 #include "xls/ir/channel_ops.h"
 #include "xls/ir/function.h"
 #include "xls/ir/function_builder.h"
+#include "xls/ir/instantiation.h"
 #include "xls/ir/ir_test_base.h"
 #include "xls/ir/node.h"
+#include "xls/ir/op.h"
 #include "xls/ir/proc.h"
 #include "xls/ir/register.h"
 #include "xls/ir/value.h"
@@ -246,6 +248,53 @@ TEST_F(AotCompilerTest, EmitsWasm32BlockObserverCallbacksPreservingNodeIds) {
   EXPECT_THAT(observer.ir(),
               HasSubstr(absl::StrFormat("ptr %%instance_context, i64 %d, ptr ",
                                         sum.node()->id())));
+}
+
+TEST_F(AotCompilerTest,
+       EmitsWasm32MultiBlockObserverCallbacksMatchingInlinedPackage) {
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_aot_target, "wasm32");
+
+  auto p = CreatePackage();
+  BlockBuilder child_bb("child_adder", p.get());
+  BValue ca = child_bb.InputPort("a", p->GetBitsType(32));
+  BValue cb = child_bb.InputPort("b", p->GetBitsType(32));
+  child_bb.OutputPort("sum", child_bb.Add(ca, cb));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * child, child_bb.Build());
+
+  BlockBuilder top_bb("top_blk", p.get());
+  XLS_ASSERT_OK_AND_ASSIGN(
+      BlockInstantiation * inst,
+      top_bb.block()->AddBlockInstantiation("adder_inst", child));
+  top_bb.InstantiationInput(inst, "a", top_bb.InputPort("x", p->GetBitsType(32)));
+  top_bb.InstantiationInput(inst, "b", top_bb.InputPort("y", p->GetBitsType(32)));
+  top_bb.OutputPort("out", top_bb.InstantiationOutput(inst, "sum"));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * top, top_bb.Build());
+  XLS_ASSERT_OK_AND_ASSIGN(BlockElaboration elab,
+                           BlockElaboration::Elaborate(top));
+
+  UnoptLlvmIrObserver observer;
+  JitEvaluatorOptions jit_opts;
+  jit_opts.set_include_observer_callbacks(true).set_jit_observer(&observer);
+  XLS_ASSERT_OK_AND_ASSIGN(JitObjectCode object_code,
+                           BlockJit::CreateObjectCode(elab, jit_opts));
+  ASSERT_NE(object_code.package, nullptr);
+  ASSERT_EQ(object_code.entrypoints.size(), 1);
+
+  const Node* inlined_add = nullptr;
+  for (const Node* node : object_code.entrypoints.front().function->nodes()) {
+    if (node->op() == Op::kAdd) {
+      inlined_add = node;
+      break;
+    }
+  }
+  ASSERT_NE(inlined_add, nullptr);
+  EXPECT_THAT(
+      observer.ir(),
+      HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 32"));
+  EXPECT_THAT(observer.ir(),
+              HasSubstr(absl::StrFormat("ptr %%instance_context, i64 %d, ptr ",
+                                        inlined_add->id())));
 }
 
 TEST_F(AotCompilerTest, EmitsWasm32ProcObserverCallbacksWithNodeId) {

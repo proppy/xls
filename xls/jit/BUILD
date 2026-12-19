@@ -950,6 +950,7 @@ cc_test(
         "//xls/ir:channel_ops",
         "//xls/ir:function_builder",
         "//xls/ir:ir_test_base",
+        "//xls/ir:op",
         "//xls/ir:register",
         "//xls/ir:value",
         "@abseil-cpp//absl/flags:flag",
