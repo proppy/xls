@@ -30,6 +30,7 @@
 #include "xls/common/status/ret_check.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/ir/block.h"
+#include "xls/ir/function.h"
 #include "xls/ir/function_base.h"
 #include "xls/ir/instantiation.h"
 #include "xls/ir/node.h"
@@ -82,6 +83,12 @@ std::vector<FunctionBase*> CalledFunctions(FunctionBase* function_base,
         auto [_, inserted] = called_set.insert(instantiated);
         if (inserted) {
           called.push_back(instantiated);
+        }
+      } else if (i->kind() == InstantiationKind::kExtern) {
+        Function* fn = i->AsExternInstantiation().value()->function();
+        auto [_, inserted] = called_set.insert(fn);
+        if (inserted) {
+          called.push_back(fn);
         }
       }
     }

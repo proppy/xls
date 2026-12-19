@@ -49,6 +49,7 @@
 #include "xls/common/status/status_macros.h"
 #include "xls/common/visitor.h"
 #include "xls/ir/channel.h"
+#include "xls/ir/function.h"
 #include "xls/ir/function_base.h"
 #include "xls/ir/instantiation.h"
 #include "xls/ir/ir_annotator.h"
@@ -56,6 +57,7 @@
 #include "xls/ir/node.h"
 #include "xls/ir/nodes.h"
 #include "xls/ir/op.h"
+#include "xls/ir/package.h"
 #include "xls/ir/register.h"
 #include "xls/ir/source_location.h"
 #include "xls/ir/topo_sort.h"
@@ -1271,9 +1273,14 @@ absl::StatusOr<Block*> Block::Clone(
     } else if (inst->kind() == InstantiationKind::kExtern) {
       XLS_ASSIGN_OR_RETURN(ExternInstantiation * extern_inst,
                            inst->AsExternInstantiation());
-      XLS_ASSIGN_OR_RETURN(instantiation_map[inst],
-                           cloned_block->AddExternInstantiation(
-                               inst->name(), extern_inst->function()));
+      Function* target_fn = extern_inst->function();
+      if (target_package != package()) {
+        XLS_ASSIGN_OR_RETURN(
+            target_fn, target_package->GetFunction(target_fn->name()));
+      }
+      XLS_ASSIGN_OR_RETURN(
+          instantiation_map[inst],
+          cloned_block->AddExternInstantiation(inst->name(), target_fn));
     } else if (inst->kind() == InstantiationKind::kFifo) {
       XLS_ASSIGN_OR_RETURN(FifoInstantiation * fifo_inst,
                            inst->AsFifoInstantiation());

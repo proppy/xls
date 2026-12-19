@@ -133,13 +133,8 @@ class LowerExternInstantiationsPass : public verilog::CodegenPass {
       }
       XLS_ASSIGN_OR_RETURN(ExternInstantiation * ext,
                            inst->AsExternInstantiation());
-      // ClonePackage clones functions into `package` without remapping
-      // ExternInstantiation::function(), so resolve by name in `package`.
       Function* target_fn = ext->function();
-      if (target_fn->package() != package) {
-        XLS_ASSIGN_OR_RETURN(target_fn,
-                             package->GetFunction(target_fn->name()));
-      }
+      XLS_RET_CHECK_EQ(target_fn->package(), package);
 
       absl::flat_hash_map<std::string_view, Node*> input_by_port;
       for (InstantiationInput* in : block->GetInstantiationInputs(ext)) {
