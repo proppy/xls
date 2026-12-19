@@ -174,6 +174,14 @@ absl::StatusOr<std::vector<Function*>> GetProcConstructors(const ProcDef* p,
 
 absl::StatusOr<Function*> GetTopProcConstructor(const ProcDef* proc,
                                                 TypeInfo* ti) {
+  if (proc->IsParametric()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "Parametric proc '$0' cannot be used directly as a top proc; define a "
+        "concrete non-parametric top proc that instantiates '$0' with explicit "
+        "or default parametric bindings.",
+        proc->identifier()));
+  }
+
   XLS_ASSIGN_OR_RETURN(std::vector<Function*> constructors,
                        GetProcConstructors(proc, ti));
   if (constructors.empty()) {

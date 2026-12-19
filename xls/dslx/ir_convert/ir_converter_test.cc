@@ -3380,6 +3380,36 @@ impl Main {
                        HasSubstr("Proc 'Main' does not have a constructor")));
 }
 
+TEST_F(IrConverterTest, TopParametricProcDefReportsActionableError) {
+  constexpr std::string_view program = R"(
+#![feature(explicit_state_access)]
+
+pub proc Main<N: u32 = {u32:32}> {
+  c_in: chan<uN[N]> in,
+  c_out: chan<uN[N]> out,
+}
+
+impl Main<N> {
+  pub fn new(c_in: chan<uN[N]> in, c_out: chan<uN[N]> out) -> Self {
+    Main { c_in, c_out }
+  }
+
+  fn next(self) {
+    let (tok, x) = recv(join(), self.c_in);
+    send(tok, self.c_out, x);
+  }
+}
+)";
+
+  auto import_data = CreateImportDataForTest();
+  EXPECT_THAT(
+      ConvertOneFunctionForTest(program, "Main", import_data).status(),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr(
+              "Parametric proc 'Main' cannot be used directly as a top proc")));
+}
+
 TEST_F(IrConverterTest, TopProcDefWithNoNext) {
   constexpr std::string_view program = R"(
 #![feature(explicit_state_access)]
