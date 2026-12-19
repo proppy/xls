@@ -18,9 +18,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/flags/declare.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "llvm/include/llvm/IR/LLVMContext.h"
@@ -29,6 +31,8 @@
 #include "xls/jit/jit_evaluator_options.h"
 #include "xls/jit/llvm_compiler.h"
 #include "xls/jit/observer.h"
+
+ABSL_DECLARE_FLAG(std::string, aot_target);
 
 namespace xls {
 

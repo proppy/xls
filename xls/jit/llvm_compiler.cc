@@ -66,6 +66,12 @@ void OnceInit() {
   LLVMInitializeAArch64AsmParser();
   LLVMInitializeAArch64AsmPrinter();
 
+  LLVMInitializeWebAssemblyTarget();
+  LLVMInitializeWebAssemblyTargetInfo();
+  LLVMInitializeWebAssemblyTargetMC();
+  LLVMInitializeWebAssemblyAsmParser();
+  LLVMInitializeWebAssemblyAsmPrinter();
+
   LLVMInitializeX86Target();
   LLVMInitializeX86TargetInfo();
   LLVMInitializeX86TargetMC();

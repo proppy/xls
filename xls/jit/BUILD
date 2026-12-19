@@ -484,6 +484,8 @@ cc_library(
         "@llvm-project//llvm:Passes",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:WebAssemblyAsmParser",  # build_cleaner: keep
+        "@llvm-project//llvm:WebAssemblyCodeGen",  # build_cleaner: keep
         "@llvm-project//llvm:X86AsmParser",  # build_cleaner: keep
         "@llvm-project//llvm:X86CodeGen",  # build_cleaner: keep
         "@llvm-project//llvm:ir_headers",
@@ -918,8 +920,35 @@ cc_library(
         "@llvm-project//llvm:Target",
         "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:TransformUtils",
+        "@llvm-project//llvm:WebAssemblyAsmParser",  # build_cleaner: keep
+        "@llvm-project//llvm:WebAssemblyCodeGen",  # build_cleaner: keep
         "@llvm-project//llvm:X86AsmParser",  # build_cleaner: keep
         "@llvm-project//llvm:X86CodeGen",  # build_cleaner: keep
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+cc_test(
+    name = "aot_compiler_test",
+    srcs = ["aot_compiler_test.cc"],
+    deps = [
+        ":aot_compiler",
+        ":function_base_jit",
+        ":function_jit",
+        ":jit_evaluator_options",
+        "//xls/common:xls_gunit_main",
+        "//xls/common/status:matchers",
+        "//xls/interpreter:evaluator_options",
+        "//xls/ir",
+        "//xls/ir:bits",
+        "//xls/ir:function_builder",
+        "//xls/ir:ir_test_base",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/flags:reflection",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -970,6 +999,8 @@ cc_library(
         "@llvm-project//llvm:Passes",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:WebAssemblyAsmParser",  # build_cleaner: keep
+        "@llvm-project//llvm:WebAssemblyCodeGen",  # build_cleaner: keep
         "@llvm-project//llvm:X86AsmParser",  # build_cleaner: keep
         "@llvm-project//llvm:X86CodeGen",  # build_cleaner: keep
         "@llvm-project//llvm:ir_headers",

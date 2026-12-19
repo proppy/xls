@@ -58,8 +58,8 @@
 #include "xls/jit/observer.h"
 
 ABSL_FLAG(std::string, aot_target, "native",
-          "CodeGen target. Supported values are \"native\", \"aarch64\", and "
-          "\"x86_64\"");
+          "CodeGen target. Supported values are \"native\", \"aarch64\", "
+          "\"x86_64\", \"wasm32\", and \"wasm64\"");
 
 namespace xls {
 
@@ -76,12 +76,17 @@ absl::StatusOr<std::unique_ptr<llvm::TargetMachine>>
 AotCompiler::CreateTargetMachine() {
   const std::string aot_target = absl::GetFlag(FLAGS_aot_target);
   if (aot_target != "native" && aot_target != "aarch64" &&
-      aot_target != "x86_64") {
+      aot_target != "x86_64" && aot_target != "wasm32" &&
+      aot_target != "wasm64") {
     return absl::InternalError(
         absl::StrCat("Unsupported value for aot_target: ", aot_target));
   }
   llvm::Triple target_triple;
-  if (aot_target != "native") {
+  if (aot_target == "wasm32") {
+    target_triple = llvm::Triple("wasm32-unknown-unknown");
+  } else if (aot_target == "wasm64") {
+    target_triple = llvm::Triple("wasm64-unknown-unknown");
+  } else if (aot_target != "native") {
     target_triple = llvm::Triple(llvm::sys::getProcessTriple());
     target_triple.setArchName(aot_target);
   }
@@ -95,11 +100,17 @@ AotCompiler::CreateTargetMachine() {
                      llvm::toString(error_or_target_builder.takeError())));
   };
 
-  error_or_target_builder->setRelocationModel(llvm::Reloc::Model::PIC_);
-  error_or_target_builder->setCodeModel(
-      error_or_target_builder->getTargetTriple().isAArch64()
-          ? llvm::CodeModel::Large
-          : llvm::CodeModel::Medium);
+  if (error_or_target_builder->getTargetTriple().isWasm()) {
+    // Emit static relocatable Wasm objects that link cleanly with wasm-ld/emcc
+    // without requiring dynamic-linking side-module imports (__memory_base).
+    error_or_target_builder->setRelocationModel(llvm::Reloc::Model::Static);
+  } else {
+    error_or_target_builder->setRelocationModel(llvm::Reloc::Model::PIC_);
+    error_or_target_builder->setCodeModel(
+        error_or_target_builder->getTargetTriple().isAArch64()
+            ? llvm::CodeModel::Large
+            : llvm::CodeModel::Medium);
+  }
 
   // In ahead-of-time compilation we're compiling on machines we are not
   // immediately about to run on, where runtime machines may have
@@ -124,7 +135,9 @@ AotCompiler::CreateTargetMachine() {
       error_or_target_builder->addFeatures(features);
       break;
     }
-    case llvm::Triple::aarch64: {
+    case llvm::Triple::aarch64:
+    case llvm::Triple::wasm32:
+    case llvm::Triple::wasm64: {
       error_or_target_builder->getFeatures() = llvm::SubtargetFeatures();
       break;
     }
