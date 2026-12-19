@@ -86,11 +86,14 @@ jobs:
         run: |
           bazel test -c opt --local_ram_resources=12288 --test_output=errors -- \
             //xls/codegen:maybe_materialize_fifos_pass_test \
+            //xls/dslx/ir_convert:ir_converter_test \
             //xls/estimators/delay_model:delay_estimators_test \
             //xls/estimators/delay_model/models:all \
             //xls/estimators/area_model:area_estimators_test \
             //xls/estimators/area_model/models:all \
+            //xls/ir:ir_parser_test \
             //xls/jit:aot_compiler_test \
+            //xls/jit:block_jit_test \
             //xls/public:c_api_test \
             //xls/public:test_c_api_symbols
 
@@ -452,7 +455,8 @@ jobs:
             --aot_target=wasm32 \
             --include_observer_callbacks \
             --output_object=/tmp/counter.block.obs.wasm.o \
-            --output_textproto=/tmp/counter.block.obs.wasm.textproto
+            --output_textproto=/tmp/counter.block.obs.wasm.textproto \
+            --output_inlined_block_ir=/tmp/counter.block.inlined.ir
           BLK_OBS_SYM=$(sed -n 's/^[[:space:]]*function_symbol: "\(.*\)"/\1/p' /tmp/counter.block.obs.wasm.textproto | head -n 1)
           echo "Exported Wasm block observer symbol: ${BLK_OBS_SYM}"
           [[ -n "${BLK_OBS_SYM}" ]]
@@ -486,7 +490,7 @@ jobs:
           node "${GITHUB_WORKSPACE}/dist/test_wasm_block_counter.js" \
             /tmp/counter.block.obs.wasm \
             /tmp/counter.block.obs.wasm.textproto \
-            /tmp/counter.block.ir
+            /tmp/counter.block.inlined.ir
 
       - name: Generate release changelog
         env:
