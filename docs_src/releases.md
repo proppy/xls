@@ -28,6 +28,9 @@ The following tools and libraries are packaged in the
     Buffer message instance and its accompanying schema into a DSLX module.
 -   [`dslx_ls`](tools.md#dslx-ls): Provides Language Server Protocol (LSP)
     support for DSLX.
+-   `aot_compiler_main`: Ahead-of-time compiles XLS IR functions, procs, and
+    blocks to relocatable object files (`x86_64`, `aarch64`, `wasm32`, `wasm64`)
+    or LLVM IR.
 -   `libxls.so`: Shared library exposing the XLS C API (IR parsing,
     optimization, scheduling/codegen, JIT, DSLX, and VAST). The C API is not
     ABI-stable; match declarations against the same release commit.

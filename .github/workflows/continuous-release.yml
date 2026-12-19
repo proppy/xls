@@ -70,7 +70,8 @@ jobs:
             build-essential \
             liblapack-dev \
             libblas-dev \
-            gfortran
+            gfortran \
+            lld
 
       - name: Restore Bazel cache
         uses: actions/cache/restore@v4
@@ -80,13 +81,14 @@ jobs:
           restore-keys: |
             bazel-cache-release-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Test delay/area estimator models and C API
+      - name: Test delay/area estimator models, C API, and AOT compiler
         run: |
           bazel test -c opt --local_ram_resources=12288 --test_output=errors -- \
             //xls/estimators/delay_model:delay_estimators_test \
             //xls/estimators/delay_model/models:all \
             //xls/estimators/area_model:area_estimators_test \
             //xls/estimators/area_model/models:all \
+            //xls/jit:aot_compiler_test \
             //xls/public:c_api_test \
             //xls/public:test_c_api_symbols
 
@@ -110,6 +112,7 @@ jobs:
           [[ -f THIRD_PARTY_NOTICES.txt ]]
           [[ -f libxls.so ]]
           for tool in \
+            aot_compiler_main \
             interpreter_main \
             ir_converter_main \
             opt_main \
@@ -233,6 +236,54 @@ jobs:
             assert b"__smoke__add1" in out
             print(out.decode())
             lib.xls_c_str_free(opt_flags_ir)
+          EOF
+
+      - name: Smoke test aot_compiler_main (wasm32)
+        run: |
+          cd "xls-${VERSION}-${RUNNER_OS@L}-${RUNNER_ARCH@L}/"
+          cat << 'EOF' > /tmp/add1.ir
+          package smoke
+
+          top fn add1(x: bits[32] id=1) -> bits[32] {
+            one: bits[32] = literal(value=1, id=2)
+            ret result: bits[32] = add(x, one, id=3)
+          }
+          EOF
+          ./aot_compiler_main \
+            --input=/tmp/add1.ir \
+            --top=add1 \
+            --aot_target=wasm32 \
+            --output_object=/tmp/add1.wasm.o \
+            --output_textproto=/tmp/add1.wasm.textproto
+          cat /tmp/add1.wasm.textproto
+          SYM=$(sed -n 's/^[[:space:]]*function_symbol: "\(.*\)"/\1/p' /tmp/add1.wasm.textproto | head -n 1)
+          echo "Exported Wasm symbol: ${SYM}"
+          [[ -n "${SYM}" ]]
+          wasm-ld --no-entry --export="${SYM}" -o /tmp/add1.wasm /tmp/add1.wasm.o
+          node - "${SYM}" << 'EOF'
+          const fs = require('fs');
+          const sym = process.argv[2];
+          const wasmBytes = fs.readFileSync('/tmp/add1.wasm');
+          (async () => {
+            const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+            const memory = instance.exports.memory;
+            const base = memory.grow(1) * 65536;
+            const view = new DataView(memory.buffer);
+            const inputBuf = base + 0x00;
+            const outputBuf = base + 0x10;
+            const inputsPtrs = base + 0x20;
+            const outputsPtrs = base + 0x30;
+            const tempBuf = base + 0x40;
+            view.setUint32(inputBuf, 41, true);
+            view.setUint32(inputsPtrs, inputBuf, true);
+            view.setUint32(outputsPtrs, outputBuf, true);
+            const cont = instance.exports[sym](inputsPtrs, outputsPtrs, tempBuf, 0, 0, 0, 0n);
+            const got = view.getUint32(outputBuf, true);
+            console.log(`wasm32 ${sym}(41) -> ${got} (cont=${cont})`);
+            if (cont !== 0n || got !== 42) {
+              process.exit(1);
+            }
+          })();
           EOF
 
       - name: Generate release changelog
