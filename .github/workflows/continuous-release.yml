@@ -375,7 +375,10 @@ jobs:
             const uint8_t* inputs[1] = { (const uint8_t*)&g_state };
             uint8_t* outputs[1] = { (uint8_t*)&next_state };
             uint8_t temp_buf[64];
-            __PROC_SYM__(inputs, outputs, temp_buf, 0, &g_ctx, 0, 0);
+            int64_t cont = 0;
+            do {
+              cont = __PROC_SYM__(inputs, outputs, temp_buf, 0, &g_ctx, 0, cont);
+            } while (cont != 0);
             g_state = next_state;
             return g_ctx.out_val;
           }
