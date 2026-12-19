@@ -71,7 +71,8 @@ jobs:
             liblapack-dev \
             libblas-dev \
             gfortran \
-            lld
+            lld \
+            clang
 
       - name: Restore Bazel cache
         uses: actions/cache/restore@v4
@@ -281,6 +282,107 @@ jobs:
             const got = view.getUint32(outputBuf, true);
             console.log(`wasm32 ${sym}(41) -> ${got} (cont=${cont})`);
             if (cont !== 0n || got !== 42) {
+              process.exit(1);
+            }
+          })();
+          EOF
+
+          cat << 'EOF' > /tmp/accum.x
+          proc Accum {
+            in_ch: chan<u32> in;
+            out_ch: chan<u32> out;
+
+            init { u32:0 }
+
+            config(in_ch: chan<u32> in, out_ch: chan<u32> out) {
+              (in_ch, out_ch)
+            }
+
+            next(acc: u32) {
+              let (tok, x) = recv(join(), in_ch);
+              let sum = acc + x;
+              send(tok, out_ch, sum);
+              sum
+            }
+          }
+          EOF
+          ./ir_converter_main --top=Accum /tmp/accum.x > /tmp/accum.ir
+          ./aot_compiler_main \
+            --input=/tmp/accum.ir \
+            --top_type=PROC \
+            --aot_target=wasm32 \
+            --output_object=/tmp/accum.wasm.o \
+            --output_textproto=/tmp/accum.wasm.textproto
+          cat /tmp/accum.wasm.textproto
+          PROC_SYM=$(sed -n 's/^[[:space:]]*function_symbol: "\(.*\)"/\1/p' /tmp/accum.wasm.textproto | head -n 1)
+          echo "Exported Wasm proc symbol: ${PROC_SYM}"
+          [[ -n "${PROC_SYM}" ]]
+          cat << 'EOF' > /tmp/proc_harness.c
+          #include <stdbool.h>
+          #include <stdint.h>
+
+          struct TestCtx {
+            void* vtable[12];
+            uint32_t in_val;
+            bool has_in;
+            uint32_t out_val;
+            bool has_out;
+          };
+
+          static bool my_recv(void* raw_ctx, int64_t queue_index, uint8_t* buf) {
+            (void)queue_index;
+            struct TestCtx* ctx = (struct TestCtx*)raw_ctx;
+            if (!ctx->has_in) return false;
+            ctx->has_in = false;
+            *(uint32_t*)buf = ctx->in_val;
+            return true;
+          }
+
+          static void my_send(void* raw_ctx, int64_t queue_index,
+                              const uint8_t* data) {
+            (void)queue_index;
+            struct TestCtx* ctx = (struct TestCtx*)raw_ctx;
+            ctx->out_val = *(const uint32_t*)data;
+            ctx->has_out = true;
+          }
+
+          extern int64_t __PROC_SYM__(const uint8_t* const* inputs,
+                                      uint8_t* const* outputs,
+                                      void* temp_buffer,
+                                      void* events,
+                                      void* instance_context,
+                                      void* jit_runtime,
+                                      int64_t continuation_point);
+
+          static struct TestCtx g_ctx;
+          static uint32_t g_state = 0;
+
+          uint32_t tick_accum(uint32_t x) {
+            g_ctx.vtable[5] = (void*)my_recv;
+            g_ctx.vtable[6] = (void*)my_send;
+            g_ctx.in_val = x;
+            g_ctx.has_in = true;
+            g_ctx.has_out = false;
+            uint32_t next_state = 0;
+            const uint8_t* inputs[1] = { (const uint8_t*)&g_state };
+            uint8_t* outputs[1] = { (uint8_t*)&next_state };
+            uint8_t temp_buf[64];
+            __PROC_SYM__(inputs, outputs, temp_buf, 0, &g_ctx, 0, 0);
+            g_state = next_state;
+            return g_ctx.out_val;
+          }
+          EOF
+          clang --target=wasm32 -O2 -c -D__PROC_SYM__="${PROC_SYM}" /tmp/proc_harness.c -o /tmp/proc_harness.o
+          wasm-ld --no-entry --export=tick_accum -o /tmp/accum.wasm /tmp/accum.wasm.o /tmp/proc_harness.o
+          node << 'EOF'
+          const fs = require('fs');
+          const wasmBytes = fs.readFileSync('/tmp/accum.wasm');
+          (async () => {
+            const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+            const r1 = instance.exports.tick_accum(10);
+            const r2 = instance.exports.tick_accum(32);
+            console.log(`wasm32 proc tick_accum(10)=${r1}, tick_accum(32)=${r2}`);
+            if (r1 !== 10 || r2 !== 42) {
               process.exit(1);
             }
           })();

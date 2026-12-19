@@ -588,19 +588,24 @@ llvm::Value* InvokeCallback(llvm::IRBuilder<>* builder, llvm::Type* return_type,
   all_args.reserve(args.size() + 1);
   absl::c_copy(args, std::back_inserter(all_args));
   static_assert(InstanceContext::IsVtableOffset(kFunctionOffset));
-  llvm::ConstantInt* fn_offset = llvm::ConstantInt::get(
-      llvm::Type::getInt64Ty(builder->getContext()), kFunctionOffset);
+  static_assert(kFunctionOffset % sizeof(void (*)()) == 0);
+  // Index the vtable by slot rather than host byte offset so cross-compilation
+  // to targets with a different pointer size (e.g. wasm32) computes the
+  // target-native slot offset.
+  constexpr int64_t kSlotIndex = kFunctionOffset / sizeof(void (*)());
+  llvm::PointerType* ptr_ty = llvm::PointerType::get(builder->getContext(), 0);
+  llvm::ConstantInt* slot_index = llvm::ConstantInt::get(
+      llvm::Type::getInt64Ty(builder->getContext()), kSlotIndex);
   std::vector<llvm::Type*> params_types;
   params_types.reserve(all_args.size());
   absl::c_transform(all_args, std::back_inserter(params_types),
                     [](llvm::Value* v) { return v->getType(); });
   llvm::Value* fn_ptr_ptr =
-      builder->CreateGEP(builder->getInt8Ty(), instance_ptr, fn_offset,
-                         "callback_ptr_ptr", llvm::GEPNoWrapFlags::inBounds());
+      builder->CreateGEP(ptr_ty, instance_ptr, slot_index, "callback_ptr_ptr",
+                         llvm::GEPNoWrapFlags::inBounds());
   llvm::FunctionType* fn_type =
       llvm::FunctionType::get(return_type, params_types, /*isVarArg=*/false);
-  llvm::Value* fn_ptr = builder->CreateLoad(
-      llvm::PointerType::get(builder->getContext(), 0), fn_ptr_ptr);
+  llvm::Value* fn_ptr = builder->CreateLoad(ptr_ty, fn_ptr_ptr);
   return builder->CreateCall(fn_type, fn_ptr, all_args);
 }
 

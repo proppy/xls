@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -25,15 +26,23 @@
 #include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
 #include "llvm/include/llvm/IR/DataLayout.h"
+#include "llvm/include/llvm/IR/Module.h"
+#include "llvm/include/llvm/Support/raw_ostream.h"
 #include "xls/common/status/matchers.h"
 #include "xls/interpreter/evaluator_options.h"
 #include "xls/ir/bits.h"
+#include "xls/ir/channel.h"
+#include "xls/ir/channel_ops.h"
 #include "xls/ir/function.h"
 #include "xls/ir/function_builder.h"
 #include "xls/ir/ir_test_base.h"
+#include "xls/ir/proc.h"
+#include "xls/ir/value.h"
 #include "xls/jit/function_base_jit.h"
 #include "xls/jit/function_jit.h"
 #include "xls/jit/jit_evaluator_options.h"
+#include "xls/jit/jit_proc_runtime.h"
+#include "xls/jit/observer.h"
 
 namespace xls {
 namespace {
@@ -44,6 +53,21 @@ using ::testing::HasSubstr;
 
 constexpr std::array<uint8_t, 8> kWasmMagicAndVersion = {
     0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00,
+};
+
+class UnoptLlvmIrObserver final : public JitObserver {
+ public:
+  JitObserverRequests GetNotificationOptions() const override {
+    return {.unoptimized_module = true};
+  }
+  void UnoptimizedModule(const llvm::Module* module) override {
+    llvm::raw_string_ostream os(ir_);
+    module->print(os, nullptr);
+  }
+  const std::string& ir() const { return ir_; }
+
+ private:
+  std::string ir_;
 };
 
 class AotCompilerTest : public IrTestBase {};
@@ -94,6 +118,46 @@ TEST_F(AotCompilerTest, EmitsValidWasm64ObjectCode) {
   EXPECT_EQ(object_code.data_layout.getPointerSize(), 8);
   EXPECT_TRUE(object_code.target_layout.is_little_endian);
   EXPECT_EQ(object_code.entrypoints.size(), 1);
+}
+
+TEST_F(AotCompilerTest, EmitsWasm32ProcWithTargetScaledVtableGep) {
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_aot_target, "wasm32");
+
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * in_ch,
+      p->CreateStreamingChannel("in_ch", ChannelOps::kReceiveOnly,
+                                p->GetBitsType(32)));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * out_ch,
+      p->CreateStreamingChannel("out_ch", ChannelOps::kSendOnly,
+                                p->GetBitsType(32)));
+
+  ProcBuilder pb("accum", p.get());
+  BStateElement acc = pb.StateElement("acc", Value(UBits(0, 32)));
+  BValue tok = pb.Literal(Value::Token());
+  BValue recv = pb.Receive(in_ch, tok);
+  BValue recv_tok = pb.TupleIndex(recv, 0);
+  BValue x = pb.TupleIndex(recv, 1);
+  BValue sum = pb.Add(pb.StateRead(acc), x);
+  pb.Send(out_ch, recv_tok, sum);
+  pb.Next(acc, sum);
+  XLS_ASSERT_OK_AND_ASSIGN(Proc * proc, pb.Build());
+  XLS_ASSERT_OK(p->SetTop(proc));
+
+  UnoptLlvmIrObserver observer;
+  JitEvaluatorOptions jit_opts;
+  jit_opts.set_jit_observer(&observer);
+  XLS_ASSERT_OK_AND_ASSIGN(JitObjectCode object_code,
+                           CreateProcAotObjectCode(p.get(), jit_opts));
+  ASSERT_GE(object_code.object_code.size(), kWasmMagicAndVersion.size());
+  EXPECT_THAT(
+      absl::MakeConstSpan(object_code.object_code)
+          .first(kWasmMagicAndVersion.size()),
+      ElementsAre(0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00));
+  EXPECT_EQ(object_code.data_layout.getPointerSize(), 4);
+  EXPECT_THAT(observer.ir(), HasSubstr("getelementptr inbounds ptr, ptr"));
 }
 
 TEST_F(AotCompilerTest, RejectsUnsupportedAotTarget) {
