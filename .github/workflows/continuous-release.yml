@@ -346,6 +346,13 @@ jobs:
             ctx->has_out = true;
           }
 
+          static void my_record_next_value(void* raw_ctx, int64_t param_id,
+                                           int64_t next_id) {
+            (void)raw_ctx;
+            (void)param_id;
+            (void)next_id;
+          }
+
           extern int64_t __PROC_SYM__(const uint8_t* const* inputs,
                                       uint8_t* const* outputs,
                                       void* temp_buffer,
@@ -360,6 +367,7 @@ jobs:
           uint32_t tick_accum(uint32_t x) {
             g_ctx.vtable[5] = (void*)my_recv;
             g_ctx.vtable[6] = (void*)my_send;
+            g_ctx.vtable[7] = (void*)my_record_next_value;
             g_ctx.in_val = x;
             g_ctx.has_in = true;
             g_ctx.has_out = false;

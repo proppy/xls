@@ -157,7 +157,18 @@ TEST_F(AotCompilerTest, EmitsWasm32ProcWithTargetScaledVtableGep) {
           .first(kWasmMagicAndVersion.size()),
       ElementsAre(0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00));
   EXPECT_EQ(object_code.data_layout.getPointerSize(), 4);
-  EXPECT_THAT(observer.ir(), HasSubstr("getelementptr inbounds ptr, ptr"));
+  // On wasm32 (4-byte pointers), vtable slots 5 (receive), 6 (send), and 7
+  // (record_active_next_value) must scale to byte offsets 20, 24, and 28
+  // rather than 64-bit host offsets 40, 48, and 56.
+  EXPECT_THAT(
+      observer.ir(),
+      HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 20"));
+  EXPECT_THAT(
+      observer.ir(),
+      HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 24"));
+  EXPECT_THAT(
+      observer.ir(),
+      HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 28"));
 }
 
 TEST_F(AotCompilerTest, RejectsUnsupportedAotTarget) {
