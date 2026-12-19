@@ -445,6 +445,48 @@ jobs:
             /tmp/counter.block.wasm \
             /tmp/counter.block.wasm.textproto
 
+          ./aot_compiler_main \
+            --input=/tmp/counter.block.ir \
+            --top_type=BLOCK \
+            --aot_target=wasm32 \
+            --include_observer_callbacks \
+            --output_object=/tmp/counter.block.obs.wasm.o \
+            --output_textproto=/tmp/counter.block.obs.wasm.textproto
+          BLK_OBS_SYM=$(sed -n 's/^[[:space:]]*function_symbol: "\(.*\)"/\1/p' /tmp/counter.block.obs.wasm.textproto | head -n 1)
+          echo "Exported Wasm block observer symbol: ${BLK_OBS_SYM}"
+          [[ -n "${BLK_OBS_SYM}" ]]
+          cat << 'EOF' > /tmp/observer_shim.c
+          #include <stdint.h>
+
+          __attribute__((import_module("env"), import_name("on_node_result")))
+          extern void js_on_node_result(int64_t node_id, const uint8_t* data);
+
+          struct ObserverCtx {
+            void* vtable[12];
+          };
+
+          static void record_node_result_trampoline(void* ctx, int64_t node_id,
+                                                    const uint8_t* data) {
+            (void)ctx;
+            js_on_node_result(node_id, data);
+          }
+
+          static struct ObserverCtx g_observer_ctx;
+
+          void* get_observer_ctx(void) {
+            g_observer_ctx.vtable[8] = (void*)record_node_result_trampoline;
+            return &g_observer_ctx;
+          }
+          EOF
+          clang --target=wasm32 -O2 -c /tmp/observer_shim.c -o /tmp/observer_shim.o
+          wasm-ld --no-entry --export="${BLK_OBS_SYM}" --export=get_observer_ctx \
+            -o /tmp/counter.block.obs.wasm \
+            /tmp/counter.block.obs.wasm.o /tmp/observer_shim.o
+          node "${GITHUB_WORKSPACE}/dist/test_wasm_block_counter.js" \
+            /tmp/counter.block.obs.wasm \
+            /tmp/counter.block.obs.wasm.textproto \
+            /tmp/counter.block.ir
+
       - name: Generate release changelog
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

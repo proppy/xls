@@ -24,6 +24,7 @@
 #include "absl/flags/reflection.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "llvm/include/llvm/IR/DataLayout.h"
 #include "llvm/include/llvm/IR/Module.h"
@@ -31,13 +32,18 @@
 #include "xls/common/status/matchers.h"
 #include "xls/interpreter/evaluator_options.h"
 #include "xls/ir/bits.h"
+#include "xls/ir/block.h"
+#include "xls/ir/block_elaboration.h"
 #include "xls/ir/channel.h"
 #include "xls/ir/channel_ops.h"
 #include "xls/ir/function.h"
 #include "xls/ir/function_builder.h"
 #include "xls/ir/ir_test_base.h"
+#include "xls/ir/node.h"
 #include "xls/ir/proc.h"
+#include "xls/ir/register.h"
 #include "xls/ir/value.h"
+#include "xls/jit/block_jit.h"
 #include "xls/jit/function_base_jit.h"
 #include "xls/jit/function_jit.h"
 #include "xls/jit/jit_evaluator_options.h"
@@ -169,6 +175,122 @@ TEST_F(AotCompilerTest, EmitsWasm32ProcWithTargetScaledVtableGep) {
   EXPECT_THAT(
       observer.ir(),
       HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 28"));
+}
+
+TEST_F(AotCompilerTest, EmitsWasm32FunctionObserverCallbacksWithNodeId) {
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_aot_target, "wasm32");
+
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(32));
+  BValue sum = fb.Add(x, fb.Literal(UBits(1, 32)));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  UnoptLlvmIrObserver observer;
+  JitEvaluatorOptions jit_opts;
+  jit_opts.set_include_observer_callbacks(true).set_jit_observer(&observer);
+  XLS_ASSERT_OK_AND_ASSIGN(
+      JitObjectCode object_code,
+      FunctionJit::CreateObjectCode(f, EvaluatorOptions(), jit_opts));
+  ASSERT_GE(object_code.object_code.size(), kWasmMagicAndVersion.size());
+  EXPECT_THAT(
+      absl::MakeConstSpan(object_code.object_code)
+          .first(kWasmMagicAndVersion.size()),
+      ElementsAre(0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00));
+  EXPECT_EQ(object_code.data_layout.getPointerSize(), 4);
+  // On wasm32 (4-byte pointers), vtable slot 8 (record_node_result) scales to
+  // byte offset 32 and passes the stable IR node()->id() as i64.
+  EXPECT_THAT(
+      observer.ir(),
+      HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 32"));
+  EXPECT_THAT(observer.ir(),
+              HasSubstr(absl::StrFormat("ptr %%instance_context, i64 %d, ptr ",
+                                        sum.node()->id())));
+}
+
+TEST_F(AotCompilerTest, EmitsWasm32BlockObserverCallbacksPreservingNodeIds) {
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_aot_target, "wasm32");
+
+  auto p = CreatePackage();
+  BlockBuilder bb(TestName(), p.get());
+  XLS_ASSERT_OK(bb.block()->AddClockPort("clk"));
+  XLS_ASSERT_OK_AND_ASSIGN(Register * reg,
+                           bb.block()->AddRegister("acc", p->GetBitsType(32)));
+  BValue inc = bb.InputPort("inc", p->GetBitsType(32));
+  BValue cur = bb.RegisterRead(reg);
+  BValue sum = bb.Add(cur, inc);
+  bb.RegisterWrite(reg, sum);
+  bb.OutputPort("out", cur);
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, bb.Build());
+  XLS_ASSERT_OK_AND_ASSIGN(BlockElaboration elab,
+                           BlockElaboration::Elaborate(block));
+
+  UnoptLlvmIrObserver observer;
+  JitEvaluatorOptions jit_opts;
+  jit_opts.set_include_observer_callbacks(true).set_jit_observer(&observer);
+  XLS_ASSERT_OK_AND_ASSIGN(JitObjectCode object_code,
+                           BlockJit::CreateObjectCode(elab, jit_opts));
+  ASSERT_GE(object_code.object_code.size(), kWasmMagicAndVersion.size());
+  EXPECT_THAT(
+      absl::MakeConstSpan(object_code.object_code)
+          .first(kWasmMagicAndVersion.size()),
+      ElementsAre(0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00));
+  EXPECT_EQ(object_code.data_layout.getPointerSize(), 4);
+  // Blocks without instantiations must not clone/renumber into a fresh Package.
+  EXPECT_EQ(object_code.package, nullptr);
+  EXPECT_THAT(
+      observer.ir(),
+      HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 32"));
+  EXPECT_THAT(observer.ir(),
+              HasSubstr(absl::StrFormat("ptr %%instance_context, i64 %d, ptr ",
+                                        sum.node()->id())));
+}
+
+TEST_F(AotCompilerTest, EmitsWasm32ProcObserverCallbacksWithNodeId) {
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_aot_target, "wasm32");
+
+  auto p = CreatePackage();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * in_ch,
+      p->CreateStreamingChannel("in_ch", ChannelOps::kReceiveOnly,
+                                p->GetBitsType(32)));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * out_ch,
+      p->CreateStreamingChannel("out_ch", ChannelOps::kSendOnly,
+                                p->GetBitsType(32)));
+
+  ProcBuilder pb("accum_obs", p.get());
+  BStateElement acc = pb.StateElement("acc", Value(UBits(0, 32)));
+  BValue tok = pb.Literal(Value::Token());
+  BValue recv = pb.Receive(in_ch, tok);
+  BValue recv_tok = pb.TupleIndex(recv, 0);
+  BValue x = pb.TupleIndex(recv, 1);
+  BValue sum = pb.Add(pb.StateRead(acc), x);
+  pb.Send(out_ch, recv_tok, sum);
+  pb.Next(acc, sum);
+  XLS_ASSERT_OK_AND_ASSIGN(Proc * proc, pb.Build());
+  XLS_ASSERT_OK(p->SetTop(proc));
+
+  UnoptLlvmIrObserver observer;
+  JitEvaluatorOptions jit_opts;
+  jit_opts.set_include_observer_callbacks(true).set_jit_observer(&observer);
+  XLS_ASSERT_OK_AND_ASSIGN(JitObjectCode object_code,
+                           CreateProcAotObjectCode(p.get(), jit_opts));
+  ASSERT_GE(object_code.object_code.size(), kWasmMagicAndVersion.size());
+  EXPECT_THAT(
+      absl::MakeConstSpan(object_code.object_code)
+          .first(kWasmMagicAndVersion.size()),
+      ElementsAre(0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00));
+  EXPECT_EQ(object_code.data_layout.getPointerSize(), 4);
+  EXPECT_THAT(
+      observer.ir(),
+      HasSubstr("getelementptr inbounds i8, ptr %instance_context, i32 32"));
+  EXPECT_THAT(observer.ir(),
+              HasSubstr(absl::StrFormat("ptr %%instance_context, i64 %d, ptr ",
+                                        sum.node()->id())));
 }
 
 TEST_F(AotCompilerTest, RejectsUnsupportedAotTarget) {

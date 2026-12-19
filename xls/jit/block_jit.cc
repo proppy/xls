@@ -427,9 +427,30 @@ absl::StatusOr<std::unique_ptr<BlockJit>> BlockJit::Create(
   XLS_ASSIGN_OR_RETURN(llvm::DataLayout data_layout, comp->CreateDataLayout());
   TargetLayoutInfo target_layout =
       TargetLayoutInfo::FromDataLayout(data_layout, *comp->GetContext());
-  // NB We could avoid doing a package clone if there are no instantiations but
-  // since this is aot anyway its easier to just not bother. The cloned package
-  // isn't going to be long lived anyway.
+  if (elab.top()->block() &&
+      (*elab.top()->block())->GetInstantiations().empty()) {
+    // Avoid cloning when there are no instantiations so node()->id() values
+    // embedded in observer callbacks match the input block IR.
+    Block* block = *elab.top()->block();
+    XLS_ASSIGN_OR_RETURN(
+        auto function,
+        JittedFunctionBase::Build(block, *comp, EvaluatorOptions(),
+                                  jit_options.symbol_salt()));
+    XLS_ASSIGN_OR_RETURN(auto obj_code, std::move(comp)->GetObjectCode());
+    return JitObjectCode{
+        .object_code = std::move(obj_code),
+        .entrypoints =
+            {
+                FunctionEntrypoint{
+                    .function = block,
+                    .jit_info = std::move(function),
+                },
+            },
+        .data_layout = data_layout,
+        .target_layout = target_layout,
+        .package = nullptr,
+    };
+  }
   XLS_ASSIGN_OR_RETURN(ElaborationJitData jit_data,
                        CloneElaborationPackage(elab));
   XLS_ASSIGN_OR_RETURN(

@@ -92,10 +92,12 @@ struct InstanceContextVTable {
 
   using RecordNodeResultFn = void (*)(InstanceContext* thiz, int64_t node_ptr,
                                       const uint8_t* data);
-  // This is a shim to let JIT record what data was recorded for each node. The
-  // 'node_ptr' is the constant pointer value of the node at the time the jitted
-  // code was created. Whether it is a valid pointer to dereference depends on
-  // execution context. It will be globally unique and consistent however.
+  // This is a shim to let JIT record what data was recorded for each node. In
+  // JIT execution 'node_ptr' is the constant pointer value of the node at the
+  // time the jitted code was created; in AOT-compiled code it is the node's
+  // numeric IR id (node()->id()). Whether it is a valid pointer to dereference
+  // depends on execution context. It will be globally unique and consistent
+  // however.
   //
   // Data is in JIT data format and can be read using the appropriate type
   // information for the node.

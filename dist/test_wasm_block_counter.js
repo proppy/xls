@@ -137,7 +137,7 @@ class WasmBlockSim {
     throw new Error(`Unsupported scalar buffer size: ${size}`);
   }
 
-  tick(portValues) {
+  tick(portValues, instanceContext = 0) {
     for (const [name, value] of Object.entries(portValues)) {
       const idx = this.inputPortIndex.get(name);
       assert.notEqual(
@@ -152,13 +152,14 @@ class WasmBlockSim {
       );
     }
 
-    // Pure cycle step: no instance_context vtable or continuation needed.
+    // Pure cycle step; pass instanceContext=0 to skip observer callbacks or a
+    // non-zero InstanceContext pointer to receive record_node_result callbacks.
     const cont = this.fn(
       this.inputsPtrTable,
       this.outputsPtrTable,
       this.tempBufPtr,
       0,
-      0,
+      instanceContext,
       0,
       0n
     );
@@ -188,18 +189,53 @@ class WasmBlockSim {
   }
 }
 
+function parseBlockIrNodes(irText) {
+  const allNodeIds = new Set();
+  for (const m of irText.matchAll(/\bid=(\d+)\b/g)) {
+    allNodeIds.add(Number(m[1]));
+  }
+  const bits32Ops = new Map();
+  for (const m of irText.matchAll(
+    /^\s*\S+:\s*bits\[32\]\s*=\s*(\w+)\(.*\bid=(\d+)\b/gm
+  )) {
+    bits32Ops.set(Number(m[2]), m[1]);
+  }
+  return { allNodeIds, bits32Ops };
+}
+
 async function main() {
-  const [, , wasmPath, textprotoPath] = process.argv;
+  const [, , wasmPath, textprotoPath, blockIrPath] = process.argv;
   if (!wasmPath || !textprotoPath) {
     console.error(
-      'Usage: node dist/test_wasm_block_counter.js <block.wasm> <block.textproto>'
+      'Usage: node dist/test_wasm_block_counter.js <block.wasm> <block.textproto> [block.ir]'
     );
     process.exit(2);
   }
 
   const abi = parseEntrypointTextproto(fs.readFileSync(textprotoPath, 'utf8'));
   const wasmBytes = fs.readFileSync(wasmPath);
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+
+  const irInfo = blockIrPath
+    ? parseBlockIrNodes(fs.readFileSync(blockIrPath, 'utf8'))
+    : null;
+  let memory = null;
+  let recorded = [];
+  const imports = blockIrPath
+    ? {
+        env: {
+          on_node_result(nodeIdBigInt, dataPtr) {
+            const id = Number(nodeIdBigInt);
+            const value = irInfo.bits32Ops.has(id)
+              ? new DataView(memory.buffer).getUint32(dataPtr, true)
+              : null;
+            recorded.push({ id, value });
+          },
+        },
+      }
+    : {};
+
+  const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
+  memory = instance.exports.memory;
   const sim = new WasmBlockSim(instance, abi);
 
   const rstPort = abi.inputsNames.find((n) => n === 'rst');
@@ -212,43 +248,103 @@ async function main() {
     `Block ${abi.functionSymbol}: inputs=[${abi.inputsNames}] outputs=[${abi.outputsNames}] regs=${sim.numRegs}`
   );
 
-  // Reset counter to 0.
-  sim.tick({ [rstPort]: 1, [rdyPort]: 0 });
+  // Reset counter to 0 (with instance_context=0).
+  sim.tick({ [rstPort]: 1, [rdyPort]: 0 }, 0);
 
   // Count 0, 1 with ready asserted.
-  let out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 });
+  let out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 }, 0);
   assert.equal(out[vldPort], 1);
   assert.equal(out[dataPort], 0);
+  if (blockIrPath) {
+    // Dynamic toggle: instance_context=0 must invoke zero observer callbacks.
+    assert.equal(
+      recorded.length,
+      0,
+      `Expected 0 callbacks with instance_context=0, got ${recorded.length}`
+    );
+  }
 
-  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 });
+  const obsCtx = blockIrPath ? instance.exports.get_observer_ctx() : 0;
+  if (blockIrPath) {
+    assert.notEqual(obsCtx, 0, 'get_observer_ctx() returned null');
+  }
+
+  recorded = [];
+  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 }, obsCtx);
   assert.equal(out[vldPort], 1);
   assert.equal(out[dataPort], 1);
+  if (blockIrPath) {
+    assert.ok(
+      recorded.length > 0,
+      'Expected observer callbacks when instance_context != 0'
+    );
+    for (const entry of recorded) {
+      assert.ok(
+        irInfo.allNodeIds.has(entry.id),
+        `Observed node_id=${entry.id} not found in ${blockIrPath}`
+      );
+    }
+    assert.ok(
+      recorded.some(
+        (e) => irInfo.bits32Ops.get(e.id) === 'register_read' && e.value === 1
+      ),
+      `Expected register_read=1 in observer trace: ${JSON.stringify(recorded)}`
+    );
+    assert.ok(
+      recorded.some(
+        (e) => irInfo.bits32Ops.get(e.id) === 'add' && e.value === 2
+      ),
+      `Expected add=2 in observer trace: ${JSON.stringify(recorded)}`
+    );
+    console.log(
+      `wasm32 Block IR observer tick 1: ${recorded.length} callbacks, all node IDs matched ${blockIrPath}`
+    );
+  }
 
   // Deassert ready (backpressure): output must hold at 2 across stalled cycles.
-  out = sim.tick({ [rstPort]: 0, [rdyPort]: 0 });
+  recorded = [];
+  out = sim.tick({ [rstPort]: 0, [rdyPort]: 0 }, obsCtx);
   assert.equal(out[vldPort], 1);
   assert.equal(out[dataPort], 2);
+  if (blockIrPath) {
+    assert.ok(
+      recorded.some(
+        (e) => irInfo.bits32Ops.get(e.id) === 'register_read' && e.value === 2
+      ),
+      `Expected register_read=2 in observer trace: ${JSON.stringify(recorded)}`
+    );
+    assert.ok(
+      recorded.some(
+        (e) => irInfo.bits32Ops.get(e.id) === 'add' && e.value === 3
+      ),
+      `Expected add=3 in observer trace: ${JSON.stringify(recorded)}`
+    );
+  }
 
-  out = sim.tick({ [rstPort]: 0, [rdyPort]: 0 });
+  out = sim.tick({ [rstPort]: 0, [rdyPort]: 0 }, 0);
   assert.equal(out[vldPort], 1);
   assert.equal(out[dataPort], 2);
 
   // Reassert ready: consumes 2, then advances to 3.
-  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 });
+  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 }, 0);
   assert.equal(out[vldPort], 1);
   assert.equal(out[dataPort], 2);
 
-  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 });
+  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 }, 0);
   assert.equal(out[vldPort], 1);
   assert.equal(out[dataPort], 3);
 
   // Assert reset again and verify counter returns to 0.
-  sim.tick({ [rstPort]: 1, [rdyPort]: 0 });
-  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 });
+  sim.tick({ [rstPort]: 1, [rdyPort]: 0 }, 0);
+  out = sim.tick({ [rstPort]: 0, [rdyPort]: 1 }, 0);
   assert.equal(out[vldPort], 1);
   assert.equal(out[dataPort], 0);
 
-  console.log('wasm32 Block IR counter proc test PASSED');
+  console.log(
+    blockIrPath
+      ? 'wasm32 Block IR counter proc observer test PASSED'
+      : 'wasm32 Block IR counter proc test PASSED'
+  );
 }
 
 main().catch((err) => {

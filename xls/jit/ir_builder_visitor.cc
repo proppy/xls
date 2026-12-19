@@ -1288,10 +1288,15 @@ void NodeIrContext::FinalizeWithPointerToValue(
   llvm::IRBuilder<>* final_exit_block;
   std::optional<llvm::IRBuilder<>> build;
   if (jit_context_.llvm_compiler().include_observer_callbacks()) {
-    // Add in a call to any observers of the values.
+    // Add in a call to any observers of the values. In AOT compilation, pass
+    // the stable IR node ID instead of a transient host Node* address so
+    // callers can map callbacks back to the source IR.
+    uint64_t node_id_or_ptr =
+        jit_context_.llvm_compiler().IsAotCompiler()
+            ? static_cast<uint64_t>(node()->id())
+            : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node()));
     llvm::Value* node_ptr_val = llvm::ConstantInt::get(
-        llvm::Type::getInt64Ty(jit_context_.context()),
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node())));
+        llvm::Type::getInt64Ty(jit_context_.context()), node_id_or_ptr);
     llvm::BasicBlock* record_result_blk = llvm::BasicBlock::Create(
         jit_context_.context(), "record_result_callback", llvm_function_);
     llvm::BasicBlock* cpy_result_out_blk = llvm::BasicBlock::Create(

@@ -72,11 +72,9 @@ class AotCompiler final : public LlvmCompiler {
   absl::Status InitInternal() override;
 
  private:
-  // TODO(https://github.com/google/xls/issues/1639): It would be nice to
-  // support runtime observer callbacks in aot'd code.
   explicit AotCompiler(const JitEvaluatorOptions& jit_options)
       : LlvmCompiler(jit_options.opt_level(), jit_options.include_msan(),
-                     /*include_observer_callbacks=*/false,
+                     jit_options.include_observer_callbacks(),
                      jit_options.enable_llvm_coverage()),
         jit_options_(jit_options) {}
 

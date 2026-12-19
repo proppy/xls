@@ -108,6 +108,9 @@ ABSL_FLAG(bool, include_msan, kHasMsan,
 ABSL_FLAG(bool, enable_llvm_coverage, false,
           "Whether to include llvm's 'trace-cmp' and 'inline-8bit-counters'"
           "coverage instrumentation");
+ABSL_FLAG(bool, include_observer_callbacks, false,
+          "Whether to include runtime per-node observer callbacks "
+          "(InstanceContextVTable::record_node_result) in the compiled code.");
 
 namespace xls {
 bool AbslParseFlag(std::string_view flag_value, FunctionBase::Kind* kind,
@@ -245,6 +248,8 @@ absl::Status RealMain(const std::string& input_ir_path,
       .set_jit_observer(&obs)
       .set_symbol_salt(absl::GetFlag(FLAGS_symbol_salt))
       .set_include_msan(include_msan)
+      .set_include_observer_callbacks(
+          absl::GetFlag(FLAGS_include_observer_callbacks))
       .set_enable_llvm_coverage(absl::GetFlag(FLAGS_enable_llvm_coverage))
       .set_generate_skeleton(generate_skeleton)
       .set_generate_only_unopt_llvm_ir(only_unopt_llvm_ir);
