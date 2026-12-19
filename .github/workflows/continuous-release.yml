@@ -82,9 +82,10 @@ jobs:
           restore-keys: |
             bazel-cache-release-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Test delay/area estimator models, C API, and AOT compiler
+      - name: Test delay/area estimator models, C API, codegen, and AOT compiler
         run: |
           bazel test -c opt --local_ram_resources=12288 --test_output=errors -- \
+            //xls/codegen:maybe_materialize_fifos_pass_test \
             //xls/estimators/delay_model:delay_estimators_test \
             //xls/estimators/delay_model/models:all \
             //xls/estimators/area_model:area_estimators_test \

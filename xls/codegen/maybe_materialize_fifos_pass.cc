@@ -111,11 +111,6 @@ absl::StatusOr<Block*> MaterializeFifo(NameUniquer& uniquer, Package* p,
 
   const bool have_data = inst->data_type()->GetFlatBitCount() > 0;
 
-  // Make sure there is one extra slot at least. Bad for QOR but makes impl
-  // easier since full is always tail + size == head
-  const uint64_t slots_cnt = depth + 1;
-  Type* ptr_type = p->GetBitsType(Bits::MinBitCountUnsigned(slots_cnt));
-
   std::string ty_name = (have_data) ? inst->data_type()->ToString() : "no_data";
 
   BlockBuilder bb(uniquer.GetSanitizedUniqueName(absl::StrFormat(
@@ -127,15 +122,33 @@ absl::StatusOr<Block*> MaterializeFifo(NameUniquer& uniquer, Package* p,
   bb.AddClockPort("clk");
   BValue reset_port = bb.ResetPort(reset_name, reset_behavior);
 
+  BValue push_valid = bb.InputPort(FifoInstantiation::kPushValidPortName, u1);
+  BValue pop_ready_port =
+      bb.InputPort(FifoInstantiation::kPopReadyPortName, u1);
+
+  if (depth == 0 && bypass && !register_push && !register_pop) {
+    // A depth-0 bypass FIFO with unregistered outputs is a pure combinational
+    // pass-through requiring no registers or modulo arithmetic.
+    bb.OutputPort(FifoInstantiation::kPushReadyPortName, pop_ready_port);
+    bb.OutputPort(FifoInstantiation::kPopValidPortName, push_valid);
+    if (have_data) {
+      BValue push_data = bb.InputPort(FifoInstantiation::kPushDataPortName,
+                                      inst->data_type());
+      bb.OutputPort(FifoInstantiation::kPopDataPortName, push_data);
+    }
+    return bb.Build();
+  }
+
+  // Make sure there is one extra slot at least. Bad for QOR but makes impl
+  // easier since full is always tail + size == head
+  const uint64_t slots_cnt = depth + 1;
+  Type* ptr_type = p->GetBitsType(Bits::MinBitCountUnsigned(slots_cnt));
+
   BValue one_lit = bb.Literal(UBits(1, ptr_type->GetFlatBitCount()));
   BValue depth_lit = bb.Literal(UBits(depth, ptr_type->GetFlatBitCount()));
   BValue long_buf_size_lit =
       bb.Literal(UBits(slots_cnt, ptr_type->GetFlatBitCount() + 1),
                  SourceInfo(), "long_buf_size_lit");
-
-  BValue push_valid = bb.InputPort(FifoInstantiation::kPushValidPortName, u1);
-  BValue pop_ready_port =
-      bb.InputPort(FifoInstantiation::kPopReadyPortName, u1);
 
   XLS_ASSIGN_OR_RETURN(
       Register * head_reg,

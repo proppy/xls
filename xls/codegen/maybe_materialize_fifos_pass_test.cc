@@ -449,6 +449,43 @@ TEST_F(MaterializeFifosPassTest, ZeroWidthZeroLatencyDelayLineReturnsError) {
               absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(MaterializeFifosPassTest, DepthZeroBypassFifoIsCombinationalPassThrough) {
+  const FifoConfig kDepth0Bypass(/*depth=*/0, /*bypass=*/true,
+                                 /*register_push_outputs=*/false,
+                                 /*register_pop_outputs=*/false);
+  for (int64_t data_bit_count : {0, 8}) {
+    auto p = CreatePackage();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        Block * fifo_block,
+        MakeFifoBlock(p.get(), FifoTestParam{data_bit_count, kDepth0Bypass},
+                      FifoInstantiation::kResetPortName));
+    EXPECT_THAT(fifo_block->GetRegisters(), IsEmpty());
+
+    XLS_ASSERT_OK_AND_ASSIGN(
+        OutputPort * push_ready,
+        fifo_block->GetOutputPort(FifoInstantiation::kPushReadyPortName));
+    EXPECT_THAT(push_ready->output_source(),
+                m::InputPort(FifoInstantiation::kPopReadyPortName));
+
+    XLS_ASSERT_OK_AND_ASSIGN(
+        OutputPort * pop_valid,
+        fifo_block->GetOutputPort(FifoInstantiation::kPopValidPortName));
+    EXPECT_THAT(pop_valid->output_source(),
+                m::InputPort(FifoInstantiation::kPushValidPortName));
+
+    if (data_bit_count > 0) {
+      XLS_ASSERT_OK_AND_ASSIGN(
+          OutputPort * pop_data,
+          fifo_block->GetOutputPort(FifoInstantiation::kPopDataPortName));
+      EXPECT_THAT(pop_data->output_source(),
+                  m::InputPort(FifoInstantiation::kPushDataPortName));
+    } else {
+      EXPECT_FALSE(
+          fifo_block->GetOutputPort(FifoInstantiation::kPopDataPortName).ok());
+    }
+  }
+}
+
 class MaterializeFifosPassFuzzTest : public MaterializeFifosPassTestHelper {
  public:
   std::unique_ptr<Package> CreatePackage() const override {
