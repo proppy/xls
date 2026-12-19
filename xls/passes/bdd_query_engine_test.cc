@@ -659,5 +659,78 @@ TEST_F(BddQueryEngineImpliedQueryTest, TautologyPredicateBitIsSkipped) {
               testing::Optional(UBits(1, 1)));
 }
 
+TEST_F(BddQueryEngineTest, ZeroBitShiftAndSelectDoNotCrash) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue zero_amt = fb.Literal(UBits(0, 0));
+  BValue shll_res = fb.Shll(x, zero_amt);
+  BValue shrl_res = fb.Shrl(x, zero_amt);
+  BValue shra_res = fb.Shra(x, zero_amt);
+  BValue slice_res = fb.DynamicBitSlice(x, zero_amt, /*width=*/4);
+  BValue sel_res = fb.Select(zero_amt, {x});
+  BValue y = fb.Tuple({shll_res, shrl_res, shra_res, slice_res, sel_res});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(y));
+
+  BddQueryEngine query_engine;
+  XLS_ASSERT_OK(query_engine.Populate(f).status());
+  for (int64_t i = 0; i < 8; ++i) {
+    EXPECT_TRUE(query_engine.KnownEquals(TreeBitLocation(x.node(), i),
+                                         TreeBitLocation(shll_res.node(), i)));
+    EXPECT_TRUE(query_engine.KnownEquals(TreeBitLocation(x.node(), i),
+                                         TreeBitLocation(shrl_res.node(), i)));
+    EXPECT_TRUE(query_engine.KnownEquals(TreeBitLocation(x.node(), i),
+                                         TreeBitLocation(shra_res.node(), i)));
+    EXPECT_TRUE(query_engine.KnownEquals(TreeBitLocation(x.node(), i),
+                                         TreeBitLocation(sel_res.node(), i)));
+  }
+  for (int64_t i = 0; i < 4; ++i) {
+    EXPECT_TRUE(query_engine.KnownEquals(TreeBitLocation(x.node(), i),
+                                         TreeBitLocation(slice_res.node(), i)));
+  }
+}
+
+TEST_F(BddQueryEngineTest, ZeroBitGetTernaryWithContradictoryAssumption) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue a = fb.Param("a", p->GetBitsType(1));
+  BValue not_a = fb.Not(a);
+  BValue z = fb.Param("z", p->GetBitsType(0));
+  fb.Tuple({a, not_a, z});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  BddQueryEngine qe;
+  XLS_ASSERT_OK(qe.Populate(f).status());
+  absl::btree_map<Node*, ValueKnowledge, Node::NodeIdLessThan> givens;
+  givens[a.node()].ternary = TernaryTree::CreateSingleElementTree(
+      a.node()->GetType(), TernaryVector{TernaryValue::kKnownOne});
+  givens[not_a.node()].ternary = TernaryTree::CreateSingleElementTree(
+      not_a.node()->GetType(), TernaryVector{TernaryValue::kKnownOne});
+  std::unique_ptr<QueryEngine> unsat = qe.SpecializeGiven(givens);
+  std::optional<SharedLeafTypeTree<TernaryVector>> ternary =
+      unsat->GetTernary(z.node());
+  ASSERT_TRUE(ternary.has_value());
+  EXPECT_EQ(ternary->Get({}), TernaryVector{});
+}
+
+TEST_F(BddQueryEngineTest, SpecializeGivenZeroBitTernary) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue empty = fb.Param("empty", p->GetBitsType(0));
+  BValue x = fb.Param("x", p->GetBitsType(1));
+  fb.Tuple({empty, x});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  BddQueryEngine query_engine;
+  XLS_ASSERT_OK(query_engine.Populate(f).status());
+
+  std::unique_ptr<QueryEngine> specialized = query_engine.SpecializeGiven(
+      {{empty.node(),
+        ValueKnowledge{.ternary = TernaryTree::CreateSingleElementTree(
+                           empty.node()->GetType(), TernaryVector{})}}});
+  EXPECT_EQ(specialized->KnownValueAsBits(empty.node()), UBits(0, 0));
+  EXPECT_EQ(specialized->KnownValueAsBits(x.node()), std::nullopt);
+}
+
 }  // namespace
 }  // namespace xls

@@ -281,8 +281,10 @@ cc_library(
         "//xls/dslx/frontend:pos",
         "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:optional_ref",
     ],
 )
 
@@ -315,7 +317,6 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:optional_ref",
-        "@abseil-cpp//absl/types:span",
         "@abseil-cpp//absl/types:variant",
     ],
 )

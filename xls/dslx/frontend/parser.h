@@ -326,6 +326,11 @@ class Parser : public TokenParser {
   absl::StatusOr<NameRef*> ParseNameRef(Bindings& bindings,
                                         const Token* tok = nullptr);
 
+  // Resolves `tok` in `bindings`, returning a feature-gate error if it names an
+  // io_objects builtin and `#![feature(io_objects)]` is not enabled.
+  absl::StatusOr<BoundNode> ResolveNodeWithIoObjectsCheck(
+      const Bindings& bindings, const Token& tok);
+
   // Precondition: token cursor should be over a double colon '::' token.
   absl::StatusOr<ColonRef*> ParseColonRef(Bindings& bindings,
                                           ColonRef::Subject subject,
@@ -348,6 +353,9 @@ class Parser : public TokenParser {
 
   // As above, but does not add the parsed identifier to any set of bindings.
   absl::StatusOr<NameDef*> ParseNameDefNoBind();
+
+  absl::Status CheckForParametricShadowing(const NameDef* name_def,
+                                           const Bindings& bindings) const;
 
   // Parses a name definition and adds it to the given set of bindings.
   //
@@ -705,6 +713,7 @@ class Parser : public TokenParser {
       const Attribute& attribute);
 
   absl::Status ValidateOptionalDomainsAttribute(const Attribute& attribute);
+  absl::Status ValidateTabulateAttribute(const Attribute& attribute);
 
   // Parses a "spawn" statement, which creates & initializes a proc.
   absl::StatusOr<Spawn*> ParseSpawn(Bindings& bindings);
@@ -735,6 +744,12 @@ class Parser : public TokenParser {
   // Helper function that builds an `AssertFmtMacro` corresponding to a DSLX
   // invocation like assert_fmt!(...).
   absl::StatusOr<Expr*> BuildAssertFmtMacro(
+      const Span& span, std::string_view name, std::vector<Expr*> args,
+      const std::vector<ExprOrType>& parametrics);
+
+  // Helper function that builds a `FormatMacro` corresponding to a DSLX
+  // invocation like emit_cells!(arg0, arg1, ...).
+  absl::StatusOr<Expr*> BuildEmitCellsMacro(
       const Span& span, std::string_view name, std::vector<Expr*> args,
       const std::vector<ExprOrType>& parametrics);
 

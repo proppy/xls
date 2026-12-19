@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "xls/common/status/matchers.h"
@@ -24,6 +28,7 @@
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/type_system/typecheck_test_utils.h"
 #include "xls/dslx/type_system_v2/matchers.h"
+#include "xls/dslx/virtualizable_file_system.h"
 #include "xls/dslx/warning_kind.h"
 
 // Tests for struct definitions, instantiations, member access, and splatting
@@ -908,6 +913,32 @@ fn main() -> u5 {
                                      HasNodeWithType("s.x", "uN[5]")))));
 }
 
+TEST(TypecheckV2StructTest, UseStructAsTypeAnnotation) {
+  constexpr std::string_view kImported = R"(
+pub struct S { x: u5[2] }
+
+pub fn make_s() -> S { S{x: [1, 2]} }
+)";
+  constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
+use imported::{S, make_s};
+
+fn main() -> u5 {
+  let s: S = make_s();
+  s.x[1]
+})";
+  absl::flat_hash_map<std::filesystem::path, std::string> files = {
+      {std::filesystem::path("/imported.x"), std::string(kImported)},
+      {std::filesystem::path("/fake_main_path.x"), std::string(kProgram)},
+  };
+  auto vfs = std::make_unique<FakeFilesystem>(
+      files, /*cwd=*/std::filesystem::path("/"));
+  ImportData import_data = CreateImportDataForTest(std::move(vfs));
+  EXPECT_THAT(
+      TypecheckV2(kProgram, "fake_main_path", &import_data),
+      IsOkAndHolds(HasTypeInfo(AllOf(HasNodeWithType("s", "S { x: uN[5][2] }"),
+                                     HasNodeWithType("s.x", "uN[5]")))));
+}
+
 TEST(TypecheckV2StructTest, ImportReturnsStructWithForeignConstant) {
   constexpr std::string_view kFoo = R"(
 pub struct S<N: u32> { x: uN[N] }
@@ -1728,8 +1759,7 @@ impl S<M> {
 const X = S<4>{}.add<3>();
 const Y = S<5>{}.add<6>();
 )",
-      TypecheckFails(HasSubstr(
-          "Parametric binding `M` shadows binding from struct definition")));
+      TypecheckFails(HasSubstr("Cannot shadow parametric binding `M`")));
 }
 
 TEST(TypecheckV2StructTest, ParametricInstanceMethodUsingParametricConstant) {
@@ -2791,6 +2821,252 @@ fn test2() -> u32 {
   0
 }
 )"));
+}
+
+TEST(TypecheckV2StructTest, UseStructImplAssociatedConstant) {
+  constexpr std::string_view kImported = R"(
+pub struct Point { x: u32, y: u32 }
+impl Point {
+    pub const ZERO_X = u32:0;
+}
+)";
+  constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
+use imported::Point;
+
+fn get_zero_x() -> u32 { Point::ZERO_X }
+)";
+  absl::flat_hash_map<std::filesystem::path, std::string> files = {
+      {std::filesystem::path("/imported.x"), std::string(kImported)},
+      {std::filesystem::path("/fake_main_path.x"), std::string(kProgram)},
+  };
+  auto vfs = std::make_unique<FakeFilesystem>(
+      files, /*cwd=*/std::filesystem::path("/"));
+  ImportData import_data = CreateImportDataForTest(std::move(vfs));
+  EXPECT_THAT(
+      TypecheckV2(kProgram, "fake_main_path", &import_data),
+      IsOkAndHolds(HasTypeInfo(HasNodeWithType("get_zero_x", "() -> uN[32]"))));
+}
+
+TEST(TypecheckV2StructTest, ChainedMethodCalls) {
+  XLS_EXPECT_OK(TypecheckV2(
+      R"(
+struct Foo {
+  a: u32,
+  b: u32,
+}
+
+impl Foo {
+  fn make(a: u32) -> Self {
+    Foo { a, b: u32:0 }
+  }
+
+  fn with_a(self, a: u32) -> Self {
+    Foo { a, ..self }
+  }
+
+  fn with_b(self, b: u32) -> Self {
+    Foo { b, ..self }
+  }
+
+  fn sum(self) -> u32 {
+    self.a + self.b
+  }
+}
+
+fn test_chained(x: u32, y: u32) -> u32 {
+  Foo::make(x).with_a(x + u32:1).with_b(y).sum()
+}
+)"));
+}
+
+TEST(TypecheckV2StructTest, ChainedMethodCallsParametric) {
+  XLS_EXPECT_OK(TypecheckV2(
+      R"(
+struct Box<N: u32> {
+  a: uN[N],
+  b: uN[N],
+}
+
+impl Box<N> {
+  fn make(a: uN[N]) -> Self {
+    Box<N> { a, b: uN[N]:0 }
+  }
+
+  fn with_a(self, a: uN[N]) -> Self {
+    Box<N> { a, ..self }
+  }
+
+  fn with_b(self, b: uN[N]) -> Self {
+    Box<N> { b, ..self }
+  }
+}
+
+fn test_chained(x: u16, y: u16) -> Box<u32:16> {
+  Box<u32:16>::make(x).with_a(x).with_b(y)
+}
+)"));
+}
+
+TEST(TypecheckV2StructTest, ChainedMethodAndFieldAccess) {
+  XLS_EXPECT_OK(TypecheckV2(
+      R"(
+struct Inner {
+  v: u32,
+}
+
+impl Inner {
+  fn make(v: u32) -> Self {
+    Inner { v }
+  }
+
+  fn add<DELTA: u32>(self) -> Self {
+    Inner { v: self.v + DELTA }
+  }
+}
+
+fn test_attr_after_chain(x: u32) -> u32 {
+  Inner::make(x).add<u32:1>().add<u32:2>().v
+}
+)"));
+}
+
+TEST(TypecheckV2StructTest, StaticImplFunctionWithSameNameAsStructField) {
+  EXPECT_THAT(R"(
+struct Foo {
+  a: u32,
+  b: bool,
+}
+
+impl Foo {
+  pub fn a(v: u32) -> Self {
+    Foo { a: v, b: true }
+  }
+}
+
+fn top(x: u32) -> u32 {
+  let f = Foo::a(x);
+  f.a
+}
+)",
+              TypecheckSucceeds(HasNodeWithType("top", "(uN[32]) -> uN[32]")));
+}
+
+TEST(TypecheckV2StructTest, StaticImplConstWithSameNameAsStructField) {
+  EXPECT_THAT(R"(
+struct Foo {
+  a: u32,
+}
+
+impl Foo {
+  pub const a = u8:7;
+}
+
+fn top(f: Foo) -> (u8, u32) {
+  (Foo::a, f.a)
+}
+)",
+              TypecheckSucceeds(HasNodeWithType(
+                  "top", "(Foo { a: uN[32] }) -> (uN[8], uN[32])")));
+}
+
+TEST(TypecheckV2StructTest, SelfColonRefImplFunctionWithSameNameAsStructField) {
+  EXPECT_THAT(R"(
+struct Foo {
+  a: u32,
+}
+
+impl Foo {
+  pub fn a(v: u32) -> Self {
+    Foo { a: v }
+  }
+
+  pub fn make(v: u32) -> Self {
+    Self::a(v)
+  }
+}
+
+fn top(x: u32) -> u32 {
+  Foo::make(x).a
+}
+)",
+              TypecheckSucceeds(HasNodeWithType("top", "(uN[32]) -> uN[32]")));
+}
+
+TEST(TypecheckV2StructTest, ParametricStaticImplFunctionSameNameAsField) {
+  EXPECT_THAT(R"(
+struct Foo<N: u32> {
+  a: uN[N],
+}
+
+impl Foo<N> {
+  pub fn a(v: uN[N]) -> Self {
+    Foo { a: v }
+  }
+}
+
+fn top(x: u16) -> u16 {
+  let f = Foo<16>::a(x);
+  f.a
+}
+)",
+              TypecheckSucceeds(HasNodeWithType("top", "(uN[16]) -> uN[16]")));
+}
+
+TEST(TypecheckV2StructTest,
+     TypeAliasToStructStaticImplFunctionSameNameAsField) {
+  EXPECT_THAT(R"(
+#![feature(generics)]
+struct Foo {
+  a: u32,
+}
+
+impl Foo {
+  pub fn a(v: u32) -> Self {
+    Foo { a: v }
+  }
+}
+
+type Bar = Foo;
+
+fn make_with_alias<T: type>(x: u32) -> T {
+  type Alias = T;
+  Alias::a(x)
+}
+
+fn top(x: u32) -> (u32, u32) {
+  (Bar::a(x).a, make_with_alias<Foo>(x).a)
+}
+)",
+              TypecheckSucceeds(
+                  HasNodeWithType("top", "(uN[32]) -> (uN[32], uN[32])")));
+}
+
+TEST(TypecheckV2StructTest, ColonRefToStructFieldOnlyFails) {
+  EXPECT_THAT(
+      R"(
+struct Foo {
+  a: u32,
+}
+
+fn top() -> u32 {
+  Foo::a
+}
+)",
+      TypecheckFails(HasSubstr("Struct 'Foo' has no impl defining 'a'")));
+  EXPECT_THAT(
+      R"(
+struct Foo {
+  a: u32,
+}
+
+impl Foo {}
+
+fn top() -> u32 {
+  Foo::a
+}
+)",
+      TypecheckFails(HasSubstr("Name 'a' is not defined by the impl for struct "
+                               "'Foo'.")));
 }
 
 }  // namespace

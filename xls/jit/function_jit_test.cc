@@ -226,6 +226,64 @@ TEST(FunctionJitTest, TraceCallsUnsupported) {
                        HasSubstr("Tracing calls is not supported")));
 }
 
+TEST(FunctionJitTest, ReverseZeroWidthDoesNotProducePoison) {
+  Package p("ReverseZeroWidthDoesNotProducePoison");
+  FunctionBuilder fb("f", &p);
+  BValue x = fb.Param("x", p.GetBitsType(0));
+  BValue r = fb.Reverse(x);
+  BValue eq_zero = fb.Eq(r, fb.Literal(UBits(0, 0)));
+  BValue ne_zero = fb.Ne(r, fb.Literal(UBits(0, 0)));
+  fb.Tuple({eq_zero, ne_zero});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionJit> jit,
+                           FunctionJit::Create(f));
+  std::vector<Value> args = {Value(UBits(0, 0))};
+  XLS_ASSERT_OK_AND_ASSIGN(Value jit_result,
+                           DropInterpreterEvents(jit->Run(args)));
+  EXPECT_EQ(jit_result, Value::Tuple({Value(UBits(1, 1)), Value(UBits(0, 1))}));
+}
+
+TEST(FunctionJitTest, UMulpClearsPaddingBitsOnSecondElement) {
+  Package p("UMulpClearsPaddingBitsOnSecondElement");
+  FunctionBuilder fb("f", &p);
+  BValue a = fb.Param("a", p.GetBitsType(4));
+  BValue b = fb.Param("b", p.GetBitsType(4));
+  BValue mulp = fb.UMulp(a, b, /*output_bitwidth=*/4);
+  BValue elem1 = fb.TupleIndex(mulp, 1);
+  fb.ZeroExtend(elem1, /*new_bit_count=*/8);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionJit> jit,
+                           FunctionJit::Create(f));
+  std::vector<Value> args = {Value(UBits(1, 4)), Value(UBits(1, 4))};
+  XLS_ASSERT_OK_AND_ASSIGN(Value jit_result,
+                           DropInterpreterEvents(jit->Run(args)));
+  // Zero-extending a 4-bit element to 8 bits must never leak upper padding
+  // bits into [7:4].
+  EXPECT_EQ(jit_result.bits().Slice(4, 4), UBits(0, 4))
+      << "got " << jit_result.ToString();
+}
+
+TEST(FunctionJitTest, SMulpClearsPaddingBitsOnSecondElement) {
+  Package p("SMulpClearsPaddingBitsOnSecondElement");
+  FunctionBuilder fb("f", &p);
+  BValue a = fb.Param("a", p.GetBitsType(4));
+  BValue b = fb.Param("b", p.GetBitsType(4));
+  BValue mulp = fb.SMulp(a, b, /*output_bitwidth=*/4);
+  BValue elem1 = fb.TupleIndex(mulp, 1);
+  fb.ZeroExtend(elem1, /*new_bit_count=*/8);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionJit> jit,
+                           FunctionJit::Create(f));
+  std::vector<Value> args = {Value(UBits(1, 4)), Value(UBits(1, 4))};
+  XLS_ASSERT_OK_AND_ASSIGN(Value jit_result,
+                           DropInterpreterEvents(jit->Run(args)));
+  EXPECT_EQ(jit_result.bits().Slice(4, 4), UBits(0, 4))
+      << "got " << jit_result.ToString();
+}
+
 TEST(FunctionJitTest, TraceFmtNoArgsTest) {
   Package package("my_package");
   std::string ir_text = R"(
@@ -1401,6 +1459,50 @@ FUZZ_TEST(FunctionJitTest, TestPackedArrayWithType)
         ArrayTypeDomain(TypeDomain(/*max_bit_count=*/132,
                                    /*max_elements=*/68),
                         /*max_elements=*/1030)));
+
+TEST(FunctionJitTest, CompoundParamWithZeroBitElement) {
+  Package p("zero_bit_tuple_param");
+  FunctionBuilder fb("f", &p);
+  Type* param_type = p.GetTupleType({p.GetBitsType(0), p.GetBitsType(8)});
+  BValue param = fb.Param("x", param_type);
+  fb.TupleIndex(param, 1);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionJit> jit,
+                           FunctionJit::Create(f));
+  Value arg = Value::Tuple({Value(UBits(0, 0)), Value(UBits(0xab, 8))});
+  EXPECT_THAT(RunJitNoEvents(jit.get(), {arg}),
+              IsOkAndHolds(Value(UBits(0xab, 8))));
+
+  uint8_t packed_in = 0xab;
+  uint8_t packed_out = 0;
+  PackedBitsView<8> in_view(&packed_in, 0);
+  PackedBitsView<8> out_view(&packed_out, 0);
+  XLS_ASSERT_OK(jit->RunWithPackedViews(in_view, out_view));
+  EXPECT_EQ(packed_out, 0xab);
+}
+
+TEST(FunctionJitTest, CompoundParamWithTokenElement) {
+  Package p("token_tuple_param");
+  FunctionBuilder fb("f", &p);
+  Type* param_type = p.GetTupleType({p.GetTokenType(), p.GetBitsType(8)});
+  BValue param = fb.Param("x", param_type);
+  fb.TupleIndex(param, 1);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionJit> jit,
+                           FunctionJit::Create(f));
+  Value arg = Value::Tuple({Value::Token(), Value(UBits(0x5c, 8))});
+  EXPECT_THAT(RunJitNoEvents(jit.get(), {arg}),
+              IsOkAndHolds(Value(UBits(0x5c, 8))));
+
+  uint8_t packed_in = 0x5c;
+  uint8_t packed_out = 0;
+  PackedBitsView<8> in_view(&packed_in, 0);
+  PackedBitsView<8> out_view(&packed_out, 0);
+  XLS_ASSERT_OK(jit->RunWithPackedViews(in_view, out_view));
+  EXPECT_EQ(packed_out, 0x5c);
+}
 
 }  // namespace
 }  // namespace xls

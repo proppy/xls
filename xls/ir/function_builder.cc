@@ -745,6 +745,23 @@ BValue BuilderBase::DynamicBitSlice(BValue arg, BValue start, int64_t width,
                                        name);
 }
 
+BValue BuilderBase::Msb(BValue value, const SourceInfo& loc,
+                        std::string_view name) {
+  if (ErrorPending()) {
+    return BValue();
+  }
+  if (!value.GetType()->IsBits()) {
+    return SetError(absl::StrFormat("Msb argument must be of Bits type; is: %s",
+                                    value.GetType()->ToString()),
+                    loc);
+  }
+  const int64_t bit_count = value.BitCountOrDie();
+  if (bit_count == 0) {
+    return SetError("Msb argument must have bit width > 0; is: bits[0]", loc);
+  }
+  return BitSlice(value, bit_count - 1, /*width=*/1, loc, name);
+}
+
 BValue BuilderBase::Encode(BValue arg, const SourceInfo& loc,
                            std::string_view name) {
   if (ErrorPending()) {
@@ -1440,7 +1457,9 @@ Proc* ProcBuilder::proc() const { return absl::down_cast<Proc*>(function()); }
 BChannelWithInterfaces ProcBuilder::AddChannel(
     std::string_view name, Type* type, ChannelKind kind,
     absl::Span<const Value> initial_values,
-    std::optional<ChannelConfig> channel_config) {
+    std::optional<ChannelConfig> channel_config,
+    std::optional<ChannelStrictness> strictness,
+    std::optional<FlowControl> flow_control) {
   if (ErrorPending()) {
     return BChannelWithInterfaces{};
   }
@@ -1452,7 +1471,9 @@ BChannelWithInterfaces ProcBuilder::AddChannel(
   if (kind == ChannelKind::kStreaming) {
     auto statusor = proc()->package()->CreateStreamingChannelInProc(
         name, ChannelOps::kSendReceive, type, proc(), initial_values,
-        channel_config.value_or(ChannelConfig()));
+        channel_config.value_or(ChannelConfig()),
+        flow_control.value_or(kDefaultChannelFlowControl),
+        strictness.value_or(kDefaultChannelStrictness));
     if (!statusor.ok()) {
       SetError(statusor.status().message(), SourceInfo());
       return BChannelWithInterfaces{};
@@ -1913,6 +1934,9 @@ BValue BuilderBase::Assert(BValue token, BValue condition,
                         "type of width 1; is: %s",
                         condition.GetType()->ToString()),
         loc);
+  }
+  if (label.has_value() && label->empty()) {
+    return SetError("The label of an assert node cannot be empty.", loc);
   }
   return AddNode<xls::Assert>(loc, token.node(), condition.node(), message,
                               label, /*original_label=*/std::nullopt, name);

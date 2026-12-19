@@ -2456,9 +2456,7 @@ fn divmod() {})*";
   EXPECT_EQ(kProgram, clone->ToString());
 }
 
-// https://github.com/google/xls/issues/2876 - Re-enable when `use` is supported
-// in TIv2.
-TEST(AstClonerTest, DISABLED_Use) {
+TEST(AstClonerTest, Use) {
   constexpr std::string_view kProgram =
       R"(#![feature(use_syntax)]
 
@@ -2565,9 +2563,7 @@ fn main() -> u32 {
   EXPECT_EQ(import->name_def().definer(), import);
 }
 
-// https://github.com/google/xls/issues/2876 - Re-enable when `use` is supported
-// in TIv2.
-TEST(AstClonerTest, DISABLED_UseSetsNameDefDefinerOnClone) {
+TEST(AstClonerTest, UseSetsNameDefDefinerOnClone) {
   // Minimal use of a single module to keep the test crisp while exercising
   // UseTreeEntry leaf definer behavior and typechecking via import.
   constexpr std::string_view kImportedProgram = R"(pub const D = u32:0; )";
@@ -3170,6 +3166,23 @@ struct Point {
   XLS_ASSERT_OK_AND_ASSIGN(AstNode * clone, CloneAst(annotation));
   auto* cloned_annotation = absl::down_cast<const MemberTypeAnnotation*>(clone);
   EXPECT_FALSE(cloned_annotation->use_wrapped_type_if_proc_state());
+  EXPECT_FALSE(cloned_annotation->is_colon_ref());
+
+  const MemberTypeAnnotation* colon_ref_annotation =
+      module->Make<MemberTypeAnnotation>(
+          Span::Fake(),
+          module->Make<TypeRefTypeAnnotation>(
+              Span::Fake(), module->Make<TypeRef>(Span::Fake(), point),
+              /*parametrics=*/std::vector<ExprOrType>()),
+          "x",
+          /*use_wrapped_type_if_proc_state=*/true,
+          /*is_colon_ref=*/true);
+  XLS_ASSERT_OK_AND_ASSIGN(AstNode * colon_ref_clone,
+                           CloneAst(colon_ref_annotation));
+  auto* cloned_colon_ref =
+      absl::down_cast<const MemberTypeAnnotation*>(colon_ref_clone);
+  EXPECT_TRUE(cloned_colon_ref->use_wrapped_type_if_proc_state());
+  EXPECT_TRUE(cloned_colon_ref->is_colon_ref());
 }
 
 // Verifies that CloneModuleRemovingMembers does not clone AST nodes that belong

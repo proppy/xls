@@ -286,6 +286,30 @@ TEST_F(BitSliceSimplificationPassTest, SliceOfSignExtCaseCaseThree) {
               m::SignExt(m::BitSlice(m::Param(), /*start=*/7, /*width=*/1)));
 }
 
+TEST_F(BitSliceSimplificationPassTest, ZeroWidthSlicesConvergeWithoutDce) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue y = fb.Param("y", p->GetBitsType(8));
+  BValue start = fb.Param("start", p->GetBitsType(3));
+  BValue sum = fb.Add(x, y);
+  fb.Tuple({fb.BitSlice(sum, /*start=*/0, /*width=*/0),
+            fb.DynamicBitSlice(sum, start, /*width=*/0)});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  // Run the pass directly so DCE doesn't remove the replaced slices.
+  BitSliceSimplificationPass pass;
+  OptimizationPassOptions options;
+  PassResults results;
+  OptimizationContext context;
+  ASSERT_THAT(pass.RunOnFunctionBase(f, options, &results, context),
+              IsOkAndHolds(true));
+  EXPECT_THAT(f->return_value(),
+              m::Tuple(m::Literal(UBits(0, 0)), m::Literal(UBits(0, 0))));
+  EXPECT_THAT(pass.RunOnFunctionBase(f, options, &results, context),
+              IsOkAndHolds(false));
+}
+
 TEST_F(BitSliceSimplificationPassTest, DynamicBitSliceLiteralStart) {
   auto p = CreatePackage();
   XLS_ASSERT_OK_AND_ASSIGN(Function * f, ParseFunction(R"(
@@ -1320,6 +1344,18 @@ TEST_F(BitSliceSimplificationPassTest, HoistedSlicesPreserveNodeNames) {
   Node* named_slice = f->return_value()->operand(2);
   ASSERT_THAT(named_slice, m::Concat(m::Param("b")));
   EXPECT_EQ(named_slice->GetName(), "explicitly_named_slice");
+}
+
+TEST_F(BitSliceSimplificationPassTest, ZeroWidthSliceOfSignExtend) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(4));
+  BValue ext = fb.SignExtend(x, 8);
+  BValue slice = fb.BitSlice(ext, /*start=*/5, /*width=*/0);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(slice));
+  ScopedVerifyEquivalence sve(f, kProverTimeout);
+  ASSERT_THAT(Run(f), IsOkAndHolds(true));
+  EXPECT_THAT(f->return_value(), m::Literal(UBits(0, 0)));
 }
 
 void IrFuzzBitSliceSimplification(FuzzPackageWithArgs fuzz_package_with_args) {

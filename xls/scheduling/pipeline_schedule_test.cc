@@ -2165,6 +2165,231 @@ TEST_P(PipelineScheduleTest, ProcScheduleWithChannelDirectionSpecificDelay) {
   EXPECT_EQ(schedule.cycle(send.node()), 1);
 }
 
+TEST_P(PipelineScheduleTest, FunctionScheduleWithOverflowingIoDelay) {
+  Package p("p");
+  Type* u16 = p.GetBitsType(16);
+
+  FunctionBuilder fb("f", &p);
+  BValue x = fb.Param("x", u16);
+  BValue negate = fb.Negate(x);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(negate));
+
+  TestDelayEstimator base_estimator;
+  DecoratingDelayEstimator positive_estimator(
+      "positive", base_estimator, [](Node*, int64_t) { return 10; });
+  DecoratingDelayEstimator negative_estimator(
+      "negative", base_estimator, [](Node*, int64_t) { return -10; });
+
+  EXPECT_THAT(RunPipelineSchedule(
+                  f, positive_estimator,
+                  options().clock_period_ps(100).additional_input_delay_ps(
+                      std::numeric_limits<int64_t>::max())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("overflow"),
+                             Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(RunPipelineSchedule(
+                  f, negative_estimator,
+                  options().clock_period_ps(100).additional_input_delay_ps(
+                      std::numeric_limits<int64_t>::min())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("overflow"),
+                             Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(RunPipelineSchedule(
+                  f, TestDelayEstimator(),
+                  options().clock_period_ps(100).additional_output_delay_ps(
+                      std::numeric_limits<int64_t>::max())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("overflow"),
+                             Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(RunPipelineSchedule(
+                  f, negative_estimator,
+                  options().clock_period_ps(100).additional_output_delay_ps(
+                      std::numeric_limits<int64_t>::min())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("overflow"),
+                             Not(HasSubstr("clock_period_ps")))));
+
+  // With both `clock_period_ps` and `pipeline_stages` specified, delay overflow
+  // must still report `InvalidArgumentError` directly without suggesting
+  // increasing `--clock_period_ps`.
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          f, positive_estimator,
+          options()
+              .clock_period_ps(100)
+              .pipeline_stages(2)
+              .additional_input_delay_ps(std::numeric_limits<int64_t>::max())),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          f, negative_estimator,
+          options()
+              .clock_period_ps(100)
+              .pipeline_stages(2)
+              .additional_input_delay_ps(std::numeric_limits<int64_t>::min())),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          f, TestDelayEstimator(),
+          options()
+              .clock_period_ps(100)
+              .pipeline_stages(2)
+              .additional_output_delay_ps(std::numeric_limits<int64_t>::max())),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          f, negative_estimator,
+          options()
+              .clock_period_ps(100)
+              .pipeline_stages(2)
+              .additional_output_delay_ps(std::numeric_limits<int64_t>::min())),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+}
+
+TEST_P(PipelineScheduleTest, ProcScheduleWithOverflowingChannelAndIoDelay) {
+  Package p("p");
+  Type* u16 = p.GetBitsType(16);
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * ext_in_ch,
+      p.CreateStreamingChannel("ext_in", ChannelOps::kReceiveOnly, u16));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * int_ch,
+      p.CreateStreamingChannel("int_ch", ChannelOps::kSendReceive, u16));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * ext_out_ch,
+      p.CreateStreamingChannel("ext_out", ChannelOps::kSendOnly, u16));
+
+  TokenlessProcBuilder pb("the_proc", "tkn", &p);
+  BValue rcv_ext = pb.Receive(ext_in_ch);
+  pb.Send(int_ch, rcv_ext);
+  BValue rcv_int = pb.Receive(int_ch);
+  pb.Send(ext_out_ch, rcv_int);
+  XLS_ASSERT_OK_AND_ASSIGN(Proc * proc, pb.Build({}));
+
+  TestDelayEstimator base_estimator;
+  DecoratingDelayEstimator positive_estimator(
+      "positive", base_estimator, [](Node*, int64_t) { return 10; });
+  DecoratingDelayEstimator negative_estimator(
+      "negative", base_estimator, [](Node*, int64_t) { return -10; });
+
+  // External channel: `base_delay + max_io_delay` overflows.
+  EXPECT_THAT(RunPipelineSchedule(
+                  proc, positive_estimator,
+                  options().clock_period_ps(100).additional_input_delay_ps(
+                      std::numeric_limits<int64_t>::max())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("overflow"),
+                             Not(HasSubstr("clock_period_ps")))));
+
+  // External channel: `(base_delay + max_io_delay) + channel_delay_ps`
+  // overflows and underflows.
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          proc, TestDelayEstimator(),
+          options()
+              .clock_period_ps(100)
+              .additional_input_delay_ps(std::numeric_limits<int64_t>::max())
+              .add_additional_channel_delay_ps("ext_in", 1)),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          proc, TestDelayEstimator(),
+          options()
+              .clock_period_ps(100)
+              .additional_input_delay_ps(std::numeric_limits<int64_t>::min())
+              .additional_output_delay_ps(std::numeric_limits<int64_t>::min())
+              .add_additional_channel_delay_ps("ext_in", -1)),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+
+  // Internal channel: `base_delay + channel_delay_ps` overflows and underflows.
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          proc, positive_estimator,
+          options().clock_period_ps(100).add_additional_channel_delay_ps(
+              "int_ch", std::numeric_limits<int64_t>::max())),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          proc, negative_estimator,
+          options().clock_period_ps(100).add_additional_channel_delay_ps(
+              "int_ch:send", std::numeric_limits<int64_t>::min())),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+
+  // With both `clock_period_ps` and `pipeline_stages` specified, delay overflow
+  // must still report `InvalidArgumentError` directly without suggesting
+  // increasing `--clock_period_ps`.
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          proc, positive_estimator,
+          options()
+              .clock_period_ps(100)
+              .pipeline_stages(2)
+              .additional_input_delay_ps(std::numeric_limits<int64_t>::max())),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          proc, TestDelayEstimator(),
+          options()
+              .clock_period_ps(100)
+              .pipeline_stages(2)
+              .additional_input_delay_ps(std::numeric_limits<int64_t>::max())
+              .add_additional_channel_delay_ps("ext_in", 1)),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(
+      RunPipelineSchedule(
+          proc, TestDelayEstimator(),
+          options()
+              .clock_period_ps(100)
+              .pipeline_stages(2)
+              .additional_input_delay_ps(std::numeric_limits<int64_t>::min())
+              .additional_output_delay_ps(std::numeric_limits<int64_t>::min())
+              .add_additional_channel_delay_ps("ext_in", -1)),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          AllOf(HasSubstr("overflow"), Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(RunPipelineSchedule(
+                  proc, positive_estimator,
+                  options()
+                      .clock_period_ps(100)
+                      .pipeline_stages(2)
+                      .add_additional_channel_delay_ps(
+                          "int_ch", std::numeric_limits<int64_t>::max())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("overflow"),
+                             Not(HasSubstr("clock_period_ps")))));
+  EXPECT_THAT(RunPipelineSchedule(
+                  proc, negative_estimator,
+                  options()
+                      .clock_period_ps(100)
+                      .pipeline_stages(2)
+                      .add_additional_channel_delay_ps(
+                          "int_ch:send", std::numeric_limits<int64_t>::min())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("overflow"),
+                             Not(HasSubstr("clock_period_ps")))));
+}
+
 TEST_P(PipelineScheduleTest, ProcScheduleWithConstraints) {
   if (is_random()) {
     GTEST_SKIP() << "Random scheduler does not fully respect this constraint "
@@ -2560,6 +2785,46 @@ TEST_P(PipelineScheduleErrorTest, ProcWithZeroReadsErrors) {
   EXPECT_THAT(RunPipelineSchedule(proc, TestDelayEstimator(), options),
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                                      testing::HasSubstr("has no reads")));
+}
+
+TEST_P(PipelineScheduleTest, ArcThroughputEnforcedWithoutDefaultConstraints) {
+  Package p(TestName());
+  Type* u32 = p.GetBitsType(32);
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * out_ch,
+      p.CreateStreamingChannel("out_ch", ChannelOps::kSendOnly, u32));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Channel * in_ch,
+      p.CreateStreamingChannel("in_ch", ChannelOps::kReceiveOnly, u32));
+
+  // The receive depends on a send of the state, so with a SendThenRecv latency
+  // of 1 the next value lands at least one cycle after the state read.
+  ProcBuilder pb("the_proc", &p);
+  BStateElement se = pb.StateElement("state", Value(UBits(0, 32)));
+  BValue read = pb.StateRead(se, /*predicate=*/std::nullopt, "R");
+  BValue send = pb.Send(out_ch, pb.Literal(Value::Token()), read);
+  BValue recv = pb.Receive(in_ch, send);
+  BValue next = pb.Next(se, pb.TupleIndex(recv, 1), /*pred=*/std::nullopt, "W");
+  XLS_ASSERT_OK_AND_ASSIGN(Proc * proc, pb.Build());
+
+  SchedulingOptions options = this->options();
+  options.clock_period_ps(1000)
+      .pipeline_stages(3)
+      .clear_constraints()
+      .add_constraint(SendThenRecvConstraint(1))
+      .worst_case_throughput(0)
+      .arc_worst_case_throughput({{{"W", "R"}, 2}});
+  XLS_ASSERT_OK_AND_ASSIGN(
+      PipelineSchedule schedule,
+      RunPipelineSchedule(proc, TestDelayEstimator(), options));
+  EXPECT_EQ(schedule.cycle(next.node()) - schedule.cycle(read.node()), 1);
+
+  // An arc throughput of 1 requires the next value in the same cycle as the
+  // state read, which conflicts with the SendThenRecv latency, even though
+  // `options.constraints()` has no backedge-specific constraint.
+  options.arc_worst_case_throughput({{{"W", "R"}, 1}});
+  EXPECT_THAT(RunPipelineSchedule(proc, TestDelayEstimator(), options),
+              absl_testing::StatusIs(testing::Not(absl::StatusCode::kOk)));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -3220,7 +3485,7 @@ TEST_F(PipelineScheduleTest, AsapFeasibilityMatchesSdcForFunctionConstraints) {
 
 // Proc exercising IOConstraint (forward, negative/reverse, mutual, unbounded,
 // missing channel, unsatisfiable), RecvsFirstSendsLastConstraint,
-// SendThenRecvConstraint, SameChannelConstraint, BackedgeConstraint,
+// SendThenRecvConstraint, SameChannelConstraint, backedge throughput limits,
 // arc_worst_case_throughput, dead-after-synthesis state, and syntactically
 // negated state predicates.
 TEST_F(PipelineScheduleTest, AsapFeasibilityMatchesSdcForProcConstraints) {
@@ -3280,7 +3545,6 @@ TEST_F(PipelineScheduleTest, AsapFeasibilityMatchesSdcForProcConstraints) {
   option_sets.push_back(
       SchedulingOptions()
           .clear_constraints()
-          .add_constraint(BackedgeConstraint())
           .worst_case_throughput(0)
           .arc_worst_case_throughput({{{"w0", "r0"}, 3}})
           .add_constraint(IOConstraint("in_a", IODirection::kReceive, "out",
@@ -3296,7 +3560,6 @@ TEST_F(PipelineScheduleTest, AsapFeasibilityMatchesSdcForProcConstraints) {
   // Tight arc throughput (may become infeasible at tight clock periods).
   option_sets.push_back(SchedulingOptions()
                             .clear_constraints()
-                            .add_constraint(BackedgeConstraint())
                             .worst_case_throughput(0)
                             .arc_worst_case_throughput({{{"w0", "r0"}, 2}})
                             .add_constraint(SendThenRecvConstraint(1)));
@@ -3880,7 +4143,7 @@ void AsapFeasibilityMatchesSdcForProcs(
   XLS_ASSERT_OK_AND_ASSIGN(Proc * proc, pb.Build());
 
   SchedulingOptions options;
-  options.clear_constraints().add_constraint(BackedgeConstraint());
+  options.clear_constraints();
   if (pipeline_stages.has_value()) {
     options.pipeline_stages(*pipeline_stages);
   }

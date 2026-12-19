@@ -785,6 +785,10 @@ class BuilderBase {
                          const SourceInfo& loc = SourceInfo(),
                          std::string_view name = "");
 
+  // Returns the most significant bit of the given value.
+  BValue Msb(BValue value, const SourceInfo& loc = SourceInfo(),
+             std::string_view name = "");
+
   // Binary encodes the n-bit input to a log_2(n) bit output.
   BValue Encode(BValue arg, const SourceInfo& loc = SourceInfo(),
                 std::string_view name = "");
@@ -1051,7 +1055,9 @@ class ProcBuilder : public BuilderBase {
       std::string_view name, Type* type,
       ChannelKind kind = ChannelKind::kStreaming,
       absl::Span<const Value> initial_values = {},
-      std::optional<ChannelConfig> channel_config = std::nullopt);
+      std::optional<ChannelConfig> channel_config = std::nullopt,
+      std::optional<ChannelStrictness> strictness = std::nullopt,
+      std::optional<FlowControl> flow_control = std::nullopt);
 
   // Add an interface channel to the proc. Only can be called for new style
   // procs.

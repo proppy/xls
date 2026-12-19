@@ -159,6 +159,34 @@ fn broken_if(a: u32) -> bool {
       TypecheckFails(HasSubstr("Unable to evaluate const conditional")));
 }
 
+TEST(TypecheckV2Test, ConstConditionalLocalConstCannotShadowParametric) {
+  EXPECT_THAT(
+      R"(
+fn f<N: u32>() -> u32 {
+  const N = N % u32:4;
+  const if N == u32:0 {
+    u32:0
+  } else {
+    u16:0
+  }
+}
+const X = f<u32:4>();
+)",
+      TypecheckFails(HasSubstr("Cannot shadow parametric binding `N`")));
+}
+
+TEST(TypecheckV2Test, ConstConditionalLocalConstWithDistinctName) {
+  EXPECT_THAT(R"(
+fn f<N: u32>() -> u32 {
+  const N_MOD = N % u32:4;
+  const if N_MOD == u32:0 { u32:0 } else { u16:0 }
+}
+const X = f<u32:4>();
+const_assert!(X == u32:0);
+)",
+              TypecheckSucceeds(HasNodeWithType("X", "uN[32]")));
+}
+
 TEST(TypecheckV2Test, BinopWithConversionForUnification) {
   EXPECT_THAT(R"(
 fn lsb<S: bool, N: u32>(x: xN[S][N]) -> u1 { x as u1 }
@@ -2017,6 +2045,27 @@ impl Top {
     EXPECT_EQ(spawns[0].GetProcInitializerOrDie().proc_def(),
               c_val ? truthy : falsy);
   }
+}
+
+TEST(TypecheckV2Test, ConstForOverEnumArray) {
+  EXPECT_THAT(R"(
+enum MyEnum : u2 {
+  A = 0,
+  B = 1,
+  C = 2,
+}
+
+const ITEMS = [MyEnum::A, MyEnum::B, MyEnum::C];
+
+fn sum_enums() -> u8 {
+  const for (e, acc): (MyEnum, u8) in ITEMS {
+    acc + (e as u8)
+  }(u8:0)
+}
+
+const_assert!(sum_enums() == u8:3);
+)",
+              TypecheckSucceeds(HasNodeWithType("sum_enums", "() -> uN[8]")));
 }
 
 }  // namespace

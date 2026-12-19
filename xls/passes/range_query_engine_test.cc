@@ -52,6 +52,7 @@
 #include "xls/ir/type.h"
 #include "xls/ir/value.h"
 #include "xls/ir/value_builder.h"
+#include "xls/passes/query_engine.h"
 
 namespace xls {
 namespace {
@@ -2979,6 +2980,182 @@ TEST_F(RangeQueryEngineTest, MaxMinUnsignedValue) {
   EXPECT_EQ(engine.MaxUnsignedValue(xy.node()), UBits(15, 8));
   EXPECT_EQ(engine.MinUnsignedValue(xyz.node()), UBits(4, 8));
   EXPECT_EQ(engine.MinUnsignedValue(xy.node()), UBits(3, 8));
+}
+
+// Returns `RangeData` for a node known to be exactly `value`.
+RangeData PreciseRangeData(Node* n, const Bits& value) {
+  return RangeData{
+      .ternary = ternary_ops::BitsToTernary(value),
+      .interval_set = BitsLTT(n, {Interval::Precise(value)}),
+  };
+}
+
+TEST_F(RangeQueryEngineTest, AddOfUMulpUsesMulOperands) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue y = fb.Param("y", p->GetBitsType(8));
+  BValue umulp = fb.UMulp(x, y, /*width=*/8);
+  BValue sum = fb.Add(fb.TupleIndex(umulp, 0), fb.TupleIndex(umulp, 1));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  // Range analysis should use the umulp operands rather than the unconstrained
+  // partial products.
+  RangeQueryEngine engine;
+  engine.SetIntervalSetTree(
+      x.node(), BitsLTT(x.node(), {Interval(UBits(3, 8), UBits(5, 8))}));
+  engine.SetIntervalSetTree(
+      y.node(), BitsLTT(y.node(), {Interval(UBits(2, 8), UBits(4, 8))}));
+  XLS_ASSERT_OK(engine.Populate(f));
+  EXPECT_EQ(engine.GetIntervalSetTree(sum.node()),
+            BitsLTT(sum.node(), {Interval::Precise(UBits(6, 8)),
+                                 Interval(UBits(8, 8), UBits(10, 8)),
+                                 Interval::Precise(UBits(12, 8)),
+                                 Interval(UBits(15, 8), UBits(16, 8)),
+                                 Interval::Precise(UBits(20, 8))}));
+}
+
+TEST_F(RangeQueryEngineTest, AddOfUMulpWithKnownPartialProductIsSound) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue y = fb.Param("y", p->GetBitsType(8));
+  BValue umulp = fb.UMulp(x, y, /*width=*/8);
+  BValue p1 = fb.TupleIndex(umulp, 1);
+  BValue sum = fb.Add(fb.TupleIndex(umulp, 0), p1);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  // Constraining a partial product (e.g., p1 == 0) must not collapse p0 + p1 to
+  // 0 by multiplying the partial products together.
+  RangeQueryEngine engine;
+  LambdaRangeGivens givens(f, [&](const Node* n) -> std::optional<RangeData> {
+    if (n == x.node()) {
+      return PreciseRangeData(x.node(), UBits(13, 8));
+    }
+    if (n == y.node()) {
+      return PreciseRangeData(y.node(), UBits(6, 8));
+    }
+    if (n == p1.node()) {
+      return PreciseRangeData(p1.node(), UBits(0, 8));
+    }
+    return std::nullopt;
+  });
+  XLS_ASSERT_OK(engine.PopulateWithGivens(givens));
+  EXPECT_EQ(engine.GetIntervalSetTree(sum.node()),
+            BitsLTT(sum.node(), {Interval::Precise(UBits(78, 8))}));
+}
+
+TEST_F(RangeQueryEngineTest, AddOfUMulpWithConflictingGivensDoesNotCrash) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue y = fb.Param("y", p->GetBitsType(8));
+  BValue umulp = fb.UMulp(x, y, /*width=*/8);
+  BValue p0 = fb.TupleIndex(umulp, 0);
+  BValue p1 = fb.TupleIndex(umulp, 1);
+  BValue sum = fb.Add(p0, p1);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  // Conflicting givens (e.g., an unreachable branch where p0 + p1 != x * y)
+  // must not crash with an empty IntervalSet.
+  RangeQueryEngine engine;
+  LambdaRangeGivens givens(f, [&](const Node* n) -> std::optional<RangeData> {
+    if (n == x.node()) {
+      return PreciseRangeData(x.node(), UBits(13, 8));
+    }
+    if (n == y.node()) {
+      return PreciseRangeData(y.node(), UBits(6, 8));
+    }
+    if (n == p0.node()) {
+      return PreciseRangeData(p0.node(), UBits(1, 8));
+    }
+    if (n == p1.node()) {
+      return PreciseRangeData(p1.node(), UBits(2, 8));
+    }
+    return std::nullopt;
+  });
+  XLS_ASSERT_OK(engine.PopulateWithGivens(givens));
+  EXPECT_EQ(engine.GetIntervalSetTree(sum.node()),
+            BitsLTT(sum.node(), {Interval::Precise(UBits(3, 8))}));
+}
+
+TEST_F(RangeQueryEngineTest, TupleEqAndNeCombineWithAndOr) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue t1 = fb.Tuple({fb.Literal(UBits(1, 8)), fb.Literal(UBits(1, 8))});
+  BValue t2 = fb.Tuple({fb.Literal(UBits(1, 8)), fb.Literal(UBits(2, 8))});
+  BValue eq_node = fb.Eq(t1, t2);
+  BValue ne_node = fb.Ne(t1, t2);
+  BValue empty_a = fb.Tuple({});
+  BValue empty_b = fb.Tuple({});
+  BValue empty_eq = fb.Eq(empty_a, empty_b);
+  BValue empty_ne = fb.Ne(empty_a, empty_b);
+  fb.Tuple({eq_node, ne_node, empty_eq, empty_ne});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  RangeQueryEngine engine;
+  XLS_ASSERT_OK(engine.Populate(f));
+  EXPECT_EQ(engine.KnownValue(eq_node.node()), Value(UBits(0, 1)));
+  EXPECT_EQ(engine.KnownValue(ne_node.node()), Value(UBits(1, 1)));
+  EXPECT_EQ(engine.KnownValue(empty_eq.node()), Value(UBits(1, 1)));
+  EXPECT_EQ(engine.KnownValue(empty_ne.node()), Value(UBits(0, 1)));
+}
+
+TEST_F(RangeQueryEngineTest, TupleEqEqualAndUnknownElements) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue t1 = fb.Tuple({x, fb.Literal(UBits(1, 8))});
+  BValue t2 = fb.Tuple({x, fb.Literal(UBits(2, 8))});
+  BValue eq_node = fb.Eq(t1, t2);
+  BValue ne_node = fb.Ne(t1, t2);
+  BValue t3 = fb.Tuple({x, fb.Literal(UBits(1, 8))});
+  BValue t4 = fb.Tuple({fb.Literal(UBits(5, 8)), fb.Literal(UBits(1, 8))});
+  BValue maybe_eq = fb.Eq(t3, t4);
+  BValue maybe_ne = fb.Ne(t3, t4);
+  fb.Tuple({eq_node, ne_node, maybe_eq, maybe_ne});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  RangeQueryEngine engine;
+  XLS_ASSERT_OK(engine.Populate(f));
+  EXPECT_EQ(engine.KnownValue(eq_node.node()), Value(UBits(0, 1)));
+  EXPECT_EQ(engine.KnownValue(ne_node.node()), Value(UBits(1, 1)));
+  EXPECT_EQ(engine.KnownValue(maybe_eq.node()), std::nullopt);
+  EXPECT_EQ(engine.KnownValue(maybe_ne.node()), std::nullopt);
+}
+
+TEST_F(RangeQueryEngineTest, TupleEqAndNeWithEmptyLeafReturnsInternalError) {
+  for (bool is_eq : {true, false}) {
+    auto p = CreatePackage();
+    FunctionBuilder fb(is_eq ? "eq_fn" : "ne_fn", p.get());
+    BValue t1 =
+        fb.Param("t1", p->GetTupleType({p->GetBitsType(8), p->GetBitsType(8)}));
+    BValue t2 = fb.Tuple({fb.Literal(UBits(1, 8)), fb.Literal(UBits(2, 8))});
+    if (is_eq) {
+      fb.Eq(t1, t2);
+    } else {
+      fb.Ne(t1, t2);
+    }
+    XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+    // Give `t1` an invalid empty first leaf.
+    auto intervals = [&](Node* n) -> std::optional<RangeData> {
+      if (n == t1.node()) {
+        return RangeData{
+            .ternary = std::nullopt,
+            .interval_set = IntervalSetTree(
+                n->GetType(), {IntervalSet(/*bit_count=*/8),
+                               IntervalSet::Precise(UBits(1, 8))})};
+      }
+      return std::nullopt;
+    };
+    RangeQueryEngine engine;
+    LambdaRangeGivens test_givens(f, intervals);
+    absl::StatusOr<ReachedFixpoint> status =
+        engine.PopulateWithGivens(test_givens);
+    EXPECT_EQ(status.status().code(), absl::StatusCode::kInternal)
+        << status.status();
+  }
 }
 
 }  // namespace

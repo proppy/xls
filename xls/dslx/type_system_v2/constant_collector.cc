@@ -31,6 +31,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/substitute.h"
@@ -49,6 +50,7 @@
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/interp_value.h"
 #include "xls/dslx/interp_value_utils.h"
+#include "xls/dslx/type_system/channel_manager.h"
 #include "xls/dslx/type_system/deduce_utils.h"
 #include "xls/dslx/type_system/parametric_env.h"
 #include "xls/dslx/type_system/type.h"
@@ -64,6 +66,7 @@
 #include "xls/dslx/type_system_v2/type_annotation_utils.h"
 #include "xls/dslx/type_system_v2/type_system_tracer.h"
 #include "xls/dslx/warning_collector.h"
+#include "xls/ir/name_uniquer.h"
 
 namespace xls::dslx {
 namespace {
@@ -139,12 +142,33 @@ class Visitor : public AstNodeVisitorWithDefault {
   }
 
   absl::Status HandleNameRef(const NameRef* name_ref) override {
-    if (std::holds_alternative<const NameDef*>(name_ref->name_def())) {
-      const NameDef* name_def = std::get<const NameDef*>(name_ref->name_def());
-      if (ti_->IsKnownConstExpr(name_def)) {
-        InterpValue value = *ti_->GetConstExprOption(name_def);
-        trace_.SetResult(value);
-        ti_->NoteConstExpr(name_ref, value);
+    if (!std::holds_alternative<const NameDef*>(name_ref->name_def())) {
+      return absl::OkStatus();
+    }
+    const NameDef* name_def = std::get<const NameDef*>(name_ref->name_def());
+    if (ti_->IsKnownConstExpr(name_def)) {
+      InterpValue value = *ti_->GetConstExprOption(name_def);
+      trace_.SetResult(value);
+      ti_->NoteConstExpr(name_ref, value);
+      return absl::OkStatus();
+    }
+
+    if (std::optional<const AstNode*> resolved =
+            import_data_.ResolveUseImportedTarget(name_def->definer())) {
+      if ((*resolved)->kind() == AstNodeKind::kConstantDef) {
+        const auto* constant_def =
+            absl::down_cast<const ConstantDef*>(*resolved);
+        XLS_ASSIGN_OR_RETURN(TypeInfo * evaluation_ti,
+                             import_data_.GetRootTypeInfoForNode(constant_def));
+        absl::StatusOr<InterpValue> value = ConstexprEvaluator::EvaluateToValue(
+            &import_data_, evaluation_ti, &warning_collector_,
+            table_.GetParametricEnv(parametric_context_),
+            constant_def->value());
+        if (value.ok()) {
+          trace_.SetResult(*value);
+          ti_->NoteConstExpr(name_ref, *value);
+          ti_->NoteConstExpr(name_def, *value);
+        }
       }
     }
     return absl::OkStatus();
@@ -192,7 +216,18 @@ class Visitor : public AstNodeVisitorWithDefault {
     // imported enum member, by the subject type (the subject type of a member
     // if a ColonRef). An imported enum type itself is problematic, if we try to
     // use enum member logic for it below, so short-circuit that.
-    if (IsImport(direct_colon_ref) && type_.IsEnum() &&
+    //
+    // The subject is a module if it's `import`-bound, or `use`-bound
+    // to a whole module rather than a specific member.
+    std::optional<ImportSubject> import_subject =
+        direct_colon_ref->ResolveImportSubject();
+    bool subject_is_module_import =
+        import_subject.has_value() &&
+        (std::holds_alternative<Import*>(*import_subject) ||
+         import_data_
+             .GetUseImportedModuleInfo(std::get<UseTreeEntry*>(*import_subject))
+             .has_value());
+    if (subject_is_module_import && type_.IsEnum() &&
         std::holds_alternative<NameRef*>(direct_colon_ref->subject()) &&
         !target_is_constant_def) {
       const NameDef* name_def = std::get<const NameDef*>(
@@ -516,7 +551,8 @@ class Visitor : public AstNodeVisitorWithDefault {
       }
       if (!IsWildcardLeaf(iterator_pattern)) {
         Let* iterator = nullptr;
-        if (iterable_values && (*iterable_values)[i].FitsInUint64()) {
+        if (iterable_values && (*iterable_values)[i].IsBits() &&
+            (*iterable_values)[i].FitsInUint64()) {
           Number* value = module_.Make<Number>(
               expr->iterable()->span(), (*iterable_values)[i].ToString(true),
               NumberKind::kOther, nullptr);
@@ -666,10 +702,8 @@ class Visitor : public AstNodeVisitorWithDefault {
           table_.GetCalleeInCallerContext(invocation, parametric_context_);
       XLS_RET_CHECK(f.has_value());
 
-      if (IsBuiltin(*f) && (*f)->IsMethod()) {
-        if ((*f)->identifier() == "bind" || (*f)->identifier() == "forward") {
-          return HandleBindOrForwardInvocation(invocation, (*f)->identifier());
-        }
+      if (IsChannelSetupMethod(*f)) {
+        return HandleChannelSetupInvocation(invocation, (*f)->identifier());
       }
 
       XLS_ASSIGN_OR_RETURN(
@@ -872,8 +906,12 @@ class Visitor : public AstNodeVisitorWithDefault {
         std::optional<const StructDefBase*> proc_def,
         GetContainingStructOrProcDef(invocation, import_data_));
     if (proc_def.has_value()) {
-      ti_->AddProcDefSpawn(absl::down_cast<const ProcDef*>(*proc_def),
-                           external_initializer);
+      const auto* spawner = absl::down_cast<const ProcDef*>(*proc_def);
+      ti_->AddProcDefSpawn(spawner, external_initializer);
+      if (!IsTestProcDef(spawner)) {
+        XLS_RETURN_IF_ERROR(CheckSpawnedProcDoesNotNameOwnPorts(
+            spawner, external_initializer, invocation));
+      }
     }
     // Proc def spawns should be considered constexprs, but their value is just
     // the empty tuple. Downstream processes (e.g., bytecode interpreter, IR
@@ -882,10 +920,47 @@ class Visitor : public AstNodeVisitorWithDefault {
     return absl::OkStatus();
   }
 
-  // Records the io object constructor method call `sink.bind(source)` or
-  // `from.forward(to)` in `ChannelManager`.
-  absl::Status HandleBindOrForwardInvocation(const Invocation* invocation,
-                                             std::string_view method) {
+  // Only the spawning proc can name the channels it connects, so a child that
+  // names its own ports can't be spawned by a non-test proc.
+  absl::Status CheckSpawnedProcDoesNotNameOwnPorts(
+      const ProcDef* spawner, const InterpValue& external_initializer,
+      const Invocation* invocation) {
+    XLS_ASSIGN_OR_RETURN(
+        ProcInitializerWithTypeInfo canonical,
+        ti_->GetCanonicalProcInitializer(external_initializer));
+    const InterpValue::ProcInitializer& initializer =
+        canonical.initializer.GetProcInitializerOrDie();
+    const ProcDef* child = initializer.proc_def();
+    const ChannelManager& manager =
+        canonical.constructor_type_info->channel_manager();
+    for (const InterpValue& member : initializer.members()) {
+      for (const InterpValue& ref : GetLeafChannelReferences(member)) {
+        // `SetName` also records names on endpoints the child binds itself.
+        // Those name the child's internal channels, which it may do, not its
+        // ports.
+        if (manager.GetImplicitChannelDecl(child, ref).has_value()) {
+          continue;
+        }
+        if (absl::optional_ref<const IoObjectName> name =
+                manager.GetName(child, ref);
+            name.has_value()) {
+          return TypeInferenceErrorStatus(
+              invocation->span(), nullptr,
+              absl::Substitute(
+                  "`$0` spawns `$1`, which names its own port with `$2`; only "
+                  "the spawning proc can name the channels it connects.",
+                  spawner->identifier(), child->identifier(),
+                  name->origin->ToString()),
+              file_table_);
+        }
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  // Records a channel setup call (bind, forward, set_name) in `ChannelManager`.
+  absl::Status HandleChannelSetupInvocation(const Invocation* invocation,
+                                            std::string_view method) {
     XLS_RET_CHECK_EQ(invocation->callee()->kind(), AstNodeKind::kAttr);
     XLS_RET_CHECK_EQ(invocation->args().size(), 1);
     XLS_ASSIGN_OR_RETURN(
@@ -904,17 +979,72 @@ class Visitor : public AstNodeVisitorWithDefault {
     XLS_ASSIGN_OR_RETURN(InterpValue lhs, Evaluate(lhs_expr));
     XLS_ASSIGN_OR_RETURN(InterpValue rhs, Evaluate(rhs_expr));
     XLS_RET_CHECK(lhs.IsChannelReference());
-    XLS_RET_CHECK(rhs.IsChannelReference());
     const auto* proc_def = absl::down_cast<const ProcDef*>(*caller);
     if (method == "bind") {
+      XLS_RET_CHECK(rhs.IsChannelReference());
       XLS_RETURN_IF_ERROR(ti_->channel_manager().Bind(
           proc_def, lhs, rhs, lhs_expr, rhs_expr, invocation, file_table_));
-    } else {
-      XLS_RET_CHECK_EQ(method, "forward");
+    } else if (method == "forward") {
+      XLS_RET_CHECK(rhs.IsChannelReference());
       XLS_RETURN_IF_ERROR(ti_->channel_manager().Forward(
           proc_def, lhs, rhs, lhs_expr, rhs_expr, invocation, file_table_));
+    } else {
+      XLS_RET_CHECK_EQ(method, "set_name");
+      XLS_ASSIGN_OR_RETURN(std::string name, InterpValueAsString(rhs));
+      XLS_RETURN_IF_ERROR(ValidateChannelName(name, proc_def, invocation));
+      XLS_RETURN_IF_ERROR(ti_->channel_manager().SetName(
+          proc_def, lhs, std::move(name), lhs_expr, invocation, file_table_));
     }
     ti_->NoteConstExpr(invocation, InterpValue::MakeTuple({}));
+    return absl::OkStatus();
+  }
+
+  // Returns a `TypeInferenceErrorStatus` if `name` given by `invocation` in
+  // `proc_def` can't be used as a channel name.
+  absl::Status ValidateChannelName(std::string_view name,
+                                   const ProcDef* proc_def,
+                                   const Invocation* invocation) {
+    if (!NameUniquer::IsValidIdentifier(name)) {
+      return TypeInferenceErrorStatus(
+          invocation->span(), nullptr,
+          absl::Substitute("Channel name `$0` is not a valid identifier.",
+                           name),
+          file_table_);
+    }
+    if (absl::StrContains(name, "__")) {
+      return TypeInferenceErrorStatus(
+          invocation->span(), nullptr,
+          absl::Substitute("Channel name `$0` contains `__`, which is not "
+                           "allowed in channel names.",
+                           name),
+          file_table_);
+    }
+    // A member of `proc_def` may lower to a channel or port named after the
+    // member, which must not be renamed to make room for `name`.
+    if (proc_def->GetMemberByName(name).has_value()) {
+      return TypeInferenceErrorStatus(
+          invocation->span(), nullptr,
+          absl::Substitute("`$0` is the name of a member of `$1`; choose a "
+                           "different channel name.",
+                           name, proc_def->identifier()),
+          file_table_);
+    }
+    // Likewise, a channel parameter of the constructor may lower to a port
+    // named after the parameter.
+    if (std::optional<const Function*> constructor =
+            GetContainingFunction(invocation);
+        constructor.has_value()) {
+      for (const Param* param : (*constructor)->params()) {
+        if (param->identifier() == name) {
+          return TypeInferenceErrorStatus(
+              invocation->span(), nullptr,
+              absl::Substitute("`$0` is the name of a parameter of `$1`; "
+                               "choose a different channel name.",
+                               name, (*constructor)->identifier()),
+              file_table_);
+        }
+      }
+    }
     return absl::OkStatus();
   }
 
@@ -943,6 +1073,26 @@ class Visitor : public AstNodeVisitorWithDefault {
         InterpValue value =
             InterpValue::MakeStateElementReference((*member)->name_def());
         ti_->NoteConstExpr(node, value);
+      }
+    }
+    if (lhs_type->IsStruct()) {
+      std::optional<Function*> impl_fn =
+          lhs_type->AsStruct().struct_def_base().GetImplFunction(node->attr());
+      if (impl_fn.has_value()) {
+        if ((*impl_fn)->IsMethod()) {
+          absl::StatusOr<InterpValue> curried_val = Evaluate(node->lhs());
+          if (curried_val.ok()) {
+            InterpValue val =
+                InterpValue::MakeFunction(InterpValue::CurriedFnData{
+                    InterpValue::UserFnData{(*impl_fn)->owner(), *impl_fn},
+                    {*curried_val}});
+            ti_->NoteConstExpr(node, val);
+          }
+        } else {
+          ti_->NoteConstExpr(node,
+                             InterpValue::MakeFunction(InterpValue::UserFnData{
+                                 (*impl_fn)->owner(), *impl_fn}));
+        }
       }
     }
 

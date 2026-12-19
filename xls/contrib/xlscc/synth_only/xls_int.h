@@ -573,6 +573,12 @@ struct rt_ac_int_T {
   };
 };
 
+#ifdef __DARDANELLES__
+#define XLS_INT_MUTATOR_RET(T) T&
+#else
+#define XLS_INT_MUTATOR_RET(T) T
+#endif
+
 template <int Width, bool Signed = true>
 class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
  public:
@@ -758,7 +764,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return ret;
   }
 
-  inline XlsInt operator++() {
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator++() {
     (*this) = (*this) + 1;
     return (*this);
   }
@@ -769,7 +775,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return orig;
   }
 
-  inline XlsInt operator--() {
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator--() {
     (*this) = (*this) - 1;
     return (*this);
   }
@@ -783,7 +789,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
 #define BINARY_OP(__OP, __IR, __RES)                                        \
   template <int ToW, bool ToSign>                                           \
   inline typename rt<ToW, ToSign>::__RES operator __OP(                     \
-      const XlsInt<ToW, ToSign> &o) const {                                 \
+      const XlsInt<ToW, ToSign>& o) const {                                 \
     typedef typename rt<ToW, ToSign>::__RES Result;                         \
     Result as = *this;                                                      \
     Result bs = o;                                                          \
@@ -795,7 +801,8 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return ret;                                                             \
   }                                                                         \
   template <int ToW, bool ToSign>                                           \
-  inline XlsInt operator __OP##=(const XlsInt<ToW, ToSign> &o) {            \
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator __OP## =                      \
+      (const XlsInt<ToW, ToSign>& o) {                                      \
     (*this) = (*this)__OP o;                                                \
     return (*this);                                                         \
   }
@@ -803,7 +810,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
 #define BINARY_OP_WITH_SIGN(__OP, __IMPL, __RES)                               \
   template <int ToW, bool ToSign>                                              \
   inline typename rt<ToW, ToSign>::__RES operator __OP(                        \
-      const XlsInt<ToW, ToSign> &o) const {                                    \
+      const XlsInt<ToW, ToSign>& o) const {                                    \
     typedef typename rt<ToW, ToSign>::__RES Result;                            \
     Result as = *this;                                                         \
     Result bs = o;                                                             \
@@ -817,7 +824,8 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return ret;                                                                \
   }                                                                            \
   template <int ToW, bool ToSign>                                              \
-  inline XlsInt operator __OP##=(const XlsInt<ToW, ToSign> &o) {               \
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator __OP## =                         \
+      (const XlsInt<ToW, ToSign>& o) {                                         \
     (*this) = (*this)__OP o;                                                   \
     return (*this);                                                            \
   }
@@ -848,7 +856,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return (Result)ret;
   }
   template <int ToW, bool ToSign>
-  inline XlsInt operator/=(const XlsInt<ToW, ToSign> &o) {
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator/=(const XlsInt<ToW, ToSign>& o) {
     (*this) = (*this) / o;
     return (*this);
   }
@@ -873,7 +881,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return (Result)ret;
   }
   template <int ToW, bool ToSign>
-  inline XlsInt operator%=(const XlsInt<ToW, ToSign>& o) {
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator%=(const XlsInt<ToW, ToSign>& o) {
     (*this) = (*this) % o;
     return (*this);
   }
@@ -900,7 +908,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return (offset_trunc < 0) ? ret_left : ret_right;
   }
   template <int W2, bool S2>
-  inline XlsInt operator>>=(XlsInt<W2, S2> offset) {
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator>>=(XlsInt<W2, S2> offset) {
     (*this) = (*this) >> offset;
     return (*this);
   }
@@ -923,7 +931,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     return (offset_trunc < 0) ? ret_right : ret_left;
   }
   template <int W2, bool S2>
-  inline XlsInt operator<<=(XlsInt<W2, S2> offset) {
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator<<=(XlsInt<W2, S2> offset) {
     (*this) = (*this) << offset;
     return (*this);
   }
@@ -972,7 +980,7 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
   COMPARISON_OP_WITH_SIGN(<, LessWithSign);
   COMPARISON_OP_WITH_SIGN(<=, LessOrEqWithSign);
 
-  inline XlsInt operator=(const XlsInt &o) {
+  inline XLS_INT_MUTATOR_RET(XlsInt) operator=(const XlsInt& o) {
     asm("fn (fid)(a: bits[i]) -> bits[i] { ret op_7_(aid): bits[i] = "
         "identity(a, pos=(loc)) }"
         : "=r"(this->storage)
@@ -991,13 +999,54 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
     static_assert(ToW > 0, "Can't slice 0 bits");
     typedef XlsInt<ToW, Signed> Result;
     Result ret;
-    asm("fn (gensym slc)(a: bits[%1], o: bits[%3]) -> bits[%2] { \n"
-        "  ret (gensym slc_result): bits[%2] = "
-        "    dynamic_bit_slice(a, o, width=%2, pos=(loc))\n"
-        "}"
-        : "=r"(ret.storage)
-        : "i"(Width), "i"(ToW), "i"(index_t::width), "a"(this->storage),
-          "o"(offset.storage));
+    if constexpr (Signed) {
+      if constexpr (ToW > Width) {
+        asm("fn (gensym slc)(a: bits[%1], o: bits[%3]) -> bits[%2] { \n"
+            "  (gensym ext): bits[%2] = "
+            "    sign_ext(a, new_bit_count=%2, pos=(loc))\n"
+            "  ret (gensym slc_result): bits[%2] = "
+            "    shra((gensym ext), o, pos=(loc))\n"
+            "}"
+            : "=r"(ret.storage)
+            : "i"(Width), "i"(ToW), "i"(index_t::width), "a"(this->storage),
+              "o"(offset.storage));
+      } else if constexpr (ToW == Width) {
+        asm("fn (gensym slc)(a: bits[%1], o: bits[%3]) -> bits[%2] { \n"
+            "  ret (gensym slc_result): bits[%2] = "
+            "    shra(a, o, pos=(loc))\n"
+            "}"
+            : "=r"(ret.storage)
+            : "i"(Width), "i"(ToW), "i"(index_t::width), "a"(this->storage),
+              "o"(offset.storage));
+      } else {
+        asm("fn (gensym slc)(a: bits[%1], o: bits[%3]) -> bits[%2] { \n"
+            "  (gensym shifted): bits[%1] = shra(a, o, pos=(loc))\n"
+            "  ret (gensym slc_result): bits[%2] = "
+            "    bit_slice((gensym shifted), start=0, width=%2, pos=(loc))\n"
+            "}"
+            : "=r"(ret.storage)
+            : "i"(Width), "i"(ToW), "i"(index_t::width), "a"(this->storage),
+              "o"(offset.storage));
+      }
+    } else if constexpr (ToW > Width) {
+      asm("fn (gensym slc)(a: bits[%1], o: bits[%3]) -> bits[%2] { \n"
+          "  (gensym ext): bits[%2] = "
+          "    zero_ext(a, new_bit_count=%2, pos=(loc))\n"
+          "  ret (gensym slc_result): bits[%2] = "
+          "    dynamic_bit_slice((gensym ext), o, width=%2, pos=(loc))\n"
+          "}"
+          : "=r"(ret.storage)
+          : "i"(Width), "i"(ToW), "i"(index_t::width), "a"(this->storage),
+            "o"(offset.storage));
+    } else {
+      asm("fn (gensym slc)(a: bits[%1], o: bits[%3]) -> bits[%2] { \n"
+          "  ret (gensym slc_result): bits[%2] = "
+          "    dynamic_bit_slice(a, o, width=%2, pos=(loc))\n"
+          "}"
+          : "=r"(ret.storage)
+          : "i"(Width), "i"(ToW), "i"(index_t::width), "a"(this->storage),
+            "o"(offset.storage));
+    }
     return ret;
   }
 
@@ -1012,7 +1061,12 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
 
   // --- Hack: see comments for BitElemRef
   inline BitElemRef operator[](index_t i) {
-    return BitElemRef(static_cast<bool>(slc<1>(i)));
+    bool ret;
+    asm("fn (fid)(a: bits[i], o: bits[c]) -> bits[1] { ret op_(aid): bits[1] = "
+        "dynamic_bit_slice(a, o, width=1, pos=(loc)) }"
+        : "=r"(ret)
+        : "i"(Width), "c"(index_t::width), "a"(this->storage), "o"(i.storage));
+    return BitElemRef(ret);
 
     // NOP to ensure that clang parses the set_element functions
     set_element_bitref(0, BitElemRef(1));
@@ -1084,7 +1138,8 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
   }
 
   template <int ToW, bool ToSign>
-  XlsInt set_slc(index_t offset, XlsInt<ToW, ToSign> slice_raw) {
+  XLS_INT_MUTATOR_RET(XlsInt)
+  set_slc(index_t offset, XlsInt<ToW, ToSign> slice_raw) {
     static_assert(index_t::width > 0, "Bug in Log2Ceil");
     static_assert(Width >= ToW, "Can't set a slice wider than the source");
     static_assert(Width > 0, "Can't slice 0 bits");
@@ -1124,6 +1179,8 @@ class [[hls_synthetic_int]] XlsInt : public XlsIntBase<Width, Signed> {
   friend class XlsInt;
 };
 
+#undef XLS_INT_MUTATOR_RET
+
 template <int W2, bool S2>
 struct rt_ac_int_T<XlsInt<W2, S2> > {
   typedef XlsInt<W2, S2> i2_t;
@@ -1152,11 +1209,20 @@ inline std::ostream &operator<<(std::ostream &os,
 
 // XLS[cc] doesn't support returning a reference
 #undef ASSIGN_OP_WITH_INT
+#ifdef __DARDANELLES__
+// Dardanelles does support returning a reference.
+#define ASSIGN_OP_WITH_INT(ASSIGN_OP, C_TYPE, W2, S2)                     \
+  template <int W, bool S>                                                \
+  inline ac_int<W, S>& operator ASSIGN_OP(ac_int<W, S>& op, C_TYPE op2) { \
+    return op.operator ASSIGN_OP(ac_int<W2, S2>(op2));                    \
+  }
+#else
 #define ASSIGN_OP_WITH_INT(ASSIGN_OP, C_TYPE, W2, S2)                    \
   template <int W, bool S>                                               \
   inline ac_int<W, S> operator ASSIGN_OP(ac_int<W, S> &op, C_TYPE op2) { \
     return op.operator ASSIGN_OP(ac_int<W2, S2>(op2));                   \
   }
+#endif
 
 OPS_WITH_INT(bool, 1, false)
 OPS_WITH_INT(signed char, 8, true)

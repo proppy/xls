@@ -549,6 +549,11 @@ absl::Status IrTranslator::HandleGate(Gate* gate) {
 
 template <typename FnT>
 absl::Status IrTranslator::HandleShift(BinOp* shift, FnT fshift) {
+  // A zero-width shift amount is always 0, leaving the value unchanged.
+  if (IsZeroLen(shift->operand(1))) {
+    NoteTranslation(shift, GetValue(shift->operand(0)));
+    return absl::OkStatus();
+  }
   auto f = [shift, fshift](Z3_context ctx, Z3_ast lhs, Z3_ast rhs) {
     int64_t lhs_bit_count = shift->operand(0)->BitCountOrDie();
     int64_t rhs_bit_count = shift->operand(1)->BitCountOrDie();
@@ -781,14 +786,22 @@ Z3_ast IrTranslator::GetArrayElement(ArrayType* array_type, Z3_ast array,
   return Z3_mk_select(ctx_, array, index);
 }
 
+Z3_ast IrTranslator::GetArrayIndexValue(Node* index, ArrayType* array_type) {
+  if (index->BitCountOrDie() == 0) {
+    return GetAsFormattedArrayIndex(ctx_, int64_t{0}, array_type);
+  }
+  return GetValue(index);
+}
+
 absl::Status IrTranslator::HandleArrayIndex(ArrayIndex* array_index) {
   ScopedErrorHandler seh(ctx_);
   Type* array_type = array_index->array()->GetType();
   Z3_ast element = GetValue(array_index->array());
   for (Node* index : array_index->indices()) {
+    ArrayType* arr_type = array_type->AsArrayOrDie();
     element =
-        GetArrayElement(array_type->AsArrayOrDie(), element, GetValue(index));
-    array_type = array_type->AsArrayOrDie()->element_type();
+        GetArrayElement(arr_type, element, GetArrayIndexValue(index, arr_type));
+    array_type = arr_type->element_type();
   }
   NoteTranslation(array_index, element);
   return seh.status();
@@ -826,8 +839,11 @@ absl::Status IrTranslator::HandleArrayUpdate(ArrayUpdate* array_update) {
   ScopedErrorHandler seh(ctx_);
 
   std::vector<Z3_ast> indices;
+  Type* current_type = array_update->GetType();
   for (Node* index : array_update->indices()) {
-    indices.push_back(GetValue(index));
+    ArrayType* arr_type = current_type->AsArrayOrDie();
+    indices.push_back(GetArrayIndexValue(index, arr_type));
+    current_type = arr_type->element_type();
   }
   Z3_ast new_array = UpdateArrayElement(
       /*type=*/array_update->GetType(),
@@ -869,17 +885,15 @@ absl::Status IrTranslator::HandleArraySlice(ArraySlice* array_slice) {
   Z3_ast start_ast = GetValue(array_slice->start());
   ArrayType* input_type = array_slice->array()->GetType()->AsArrayOrDie();
   ArrayType result_type(array_slice->width(), input_type->element_type());
+  int64_t start_width = array_slice->start()->BitCountOrDie();
   int64_t min_offset_bits = Bits::MinBitCountUnsigned(array_slice->width());
   // Make sure we don't overflow.
-  int64_t offset_width =
-      1 + std::max<int64_t>(
-              min_offset_bits,
-              Z3_get_bv_sort_size(ctx_, Z3_get_sort(ctx_, start_ast)));
+  int64_t offset_width = 1 + std::max<int64_t>(min_offset_bits, start_width);
   Z3_sort index_sort = Z3_mk_bv_sort(ctx_, offset_width);
-  Z3_ast start_ext = Z3_mk_zero_ext(
-      ctx_,
-      offset_width - Z3_get_bv_sort_size(ctx_, Z3_get_sort(ctx_, start_ast)),
-      start_ast);
+  Z3_ast start_ext =
+      start_width == 0
+          ? Z3_mk_int64(ctx_, 0, index_sort)
+          : Z3_mk_zero_ext(ctx_, offset_width - start_width, start_ast);
   std::vector<Z3_ast> elements;
   for (uint64_t i = 0; i < array_slice->width(); ++i) {
     Z3_ast i_ast = Z3_mk_int64(ctx_, i, index_sort);
@@ -1146,6 +1160,10 @@ absl::Status IrTranslator::HandleZeroExtend(ExtendOp* zero_ext) {
 
 absl::Status IrTranslator::HandleBitSlice(BitSlice* bit_slice) {
   ScopedErrorHandler seh(ctx_);
+  if (bit_slice->width() == 0) {
+    NoteTranslation(bit_slice, CreateZeroBitsValue());
+    return seh.status();
+  }
   XLS_ASSIGN_OR_RETURN(Z3_ast res,
                        HandleBitSlice(GetBitVec(bit_slice->operand(0)),
                                       bit_slice->start(), bit_slice->width()));
@@ -1173,8 +1191,16 @@ absl::StatusOr<Z3_ast> IrTranslator::HandleBitSlice(Z3_ast value, int64_t start,
 
 absl::Status IrTranslator::HandleBitSliceUpdate(BitSliceUpdate* update) {
   ScopedErrorHandler seh(ctx_);
+  if (IsZeroLen(update)) {
+    NoteTranslation(update, CreateZeroBitsValue());
+    return seh.status();
+  }
+  // An empty update value leaves `to_update` unchanged.
+  if (IsZeroLen(update->update_value())) {
+    NoteTranslation(update, GetValue(update->to_update()));
+    return seh.status();
+  }
   Z3OpTranslator op_translator(ctx_);
-  Z3_ast start = GetBitVec(update->start());
   Z3_ast to_update = GetBitVec(update->to_update());
   // Get a mask that hits all update bits at the start == 0 position.
   XLS_ASSIGN_OR_RETURN(
@@ -1199,9 +1225,14 @@ absl::Status IrTranslator::HandleBitSliceUpdate(BitSliceUpdate* update) {
     ext_update_value = op_translator.ZeroExt(GetBitVec(update->update_value()),
                                              update->BitCountOrDie());
   }
-  // Shift mask and to_update over.
-  Z3_ast shift_mask = op_translator.Shll(mask, start);
-  Z3_ast shift_update_value = op_translator.Shll(ext_update_value, start);
+  // Shift mask and update value over; a zero-width start is always 0.
+  Z3_ast shift_mask = mask;
+  Z3_ast shift_update_value = ext_update_value;
+  if (!IsZeroLen(update->start())) {
+    Z3_ast start = GetBitVec(update->start());
+    shift_mask = op_translator.Shll(mask, start);
+    shift_update_value = op_translator.Shll(ext_update_value, start);
+  }
   // Invert mask
   Z3_ast inv_mask = op_translator.Not(shift_mask);
   // Zero updated part of to_update
@@ -1425,9 +1456,12 @@ absl::Status IrTranslator::HandleOneHotSel(OneHotSelect* one_hot) {
       one_hot,
       [&](Z3_ast selector, absl::Span<Z3_ast const> cases,
           absl::Span<int64_t const> idx) -> absl::StatusOr<Z3_ast> {
+        const Value& base_val = ltt_base_val.Get(idx);
         XLS_ASSIGN_OR_RETURN(
-            Z3_ast base,
-            TranslateLiteralValue(one_hot->GetType(), ltt_base_val.Get(idx)));
+            Z3_ast base, TranslateLiteralValue(one_hot->GetType(), base_val));
+        if (base_val.GetFlatBitCount() == 0) {
+          return base;
+        }
         std::vector<Z3_ast> sel_bits =
             FlattenValue(one_hot->selector()->GetType(), selector);
         if (sel_bits.empty()) {
@@ -1446,11 +1480,13 @@ absl::Status IrTranslator::HandleOneHotSel(OneHotSelect* one_hot) {
 absl::StatusOr<Z3_ast> IrTranslator::BuildBalancedPrioritySel(
     Z3OpTranslator& op_translator, Z3_ast selector,
     absl::Span<const Z3_ast> cases, Z3_ast default_val) {
-  int64_t bit_count = op_translator.GetBvBitCount(selector);
-  CHECK_EQ(bit_count, cases.size());
-  if (bit_count == 0) {
+  // Check for empty cases before calling GetBvBitCount(selector): zero-bit
+  // values are represented as empty tuple sorts in Z3 rather than bit-vectors.
+  if (cases.empty()) {
     return default_val;
   }
+  int64_t bit_count = op_translator.GetBvBitCount(selector);
+  CHECK_EQ(bit_count, cases.size());
   if (bit_count == 1) {
     return op_translator.If(selector, cases[0], default_val);
   }
@@ -1580,22 +1616,36 @@ absl::StatusOr<Z3_ast> IrTranslator::FromLeafTypeTree(
 }
 
 absl::Status IrTranslator::HandleAndReduce(BitwiseReductionOp* and_reduce) {
+  if (IsZeroLen(and_reduce->operand(0))) {
+    // Empty AND reduction is the identity element (vacuously 1).
+    XLS_ASSIGN_OR_RETURN(Z3_ast res, TranslateLiteralBits(UBits(1, 1)));
+    NoteTranslation(and_reduce, res);
+    return absl::OkStatus();
+  }
   return HandleUnary(and_reduce, Z3_mk_bvredand);
 }
 
 absl::Status IrTranslator::HandleOrReduce(BitwiseReductionOp* or_reduce) {
+  if (IsZeroLen(or_reduce->operand(0))) {
+    // Empty OR reduction is the identity element (0).
+    XLS_ASSIGN_OR_RETURN(Z3_ast res, TranslateLiteralBits(UBits(0, 1)));
+    NoteTranslation(or_reduce, res);
+    return absl::OkStatus();
+  }
   return HandleUnary(or_reduce, Z3_mk_bvredor);
 }
 
 absl::Status IrTranslator::HandleXorReduce(BitwiseReductionOp* xor_reduce) {
   ScopedErrorHandler seh(ctx_);
-  Z3_ast x = GetBitVec(xor_reduce->operand(0));
   int64_t width = xor_reduce->operand(0)->BitCountOrDie();
 
   if (width == 0) {
-    NoteTranslation(xor_reduce, CreateZeroBitsValue());
-    return absl::OkStatus();
+    // Empty XOR reduction is the identity element (0).
+    XLS_ASSIGN_OR_RETURN(Z3_ast res, TranslateLiteralBits(UBits(0, 1)));
+    NoteTranslation(xor_reduce, res);
+    return seh.status();
   }
+  Z3_ast x = GetBitVec(xor_reduce->operand(0));
 
   // Extract all bits.
   std::vector<Z3_ast> bits;
@@ -1653,7 +1703,8 @@ absl::Status IrTranslator::HandleMul(ArithOp* mul, bool is_signed) {
   // In XLS IR, multiply operands can potentially be of different widths. In Z3,
   // they can't, so we need to zero-extend (for a umul) the operands to the size
   // of the result.
-  if (IsZeroLen(mul->operand(0)) || IsZeroLen(mul->operand(1))) {
+  if (IsZeroLen(mul) || IsZeroLen(mul->operand(0)) ||
+      IsZeroLen(mul->operand(1))) {
     XLS_ASSIGN_OR_RETURN(Z3_ast res,
                          TranslateLiteralBits(UBits(0, mul->BitCountOrDie())));
     NoteTranslation(mul, res);

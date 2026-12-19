@@ -706,6 +706,9 @@ std::string Attribute::ToString() const {
                 if (arg.is_backticked) {
                   return absl::Substitute("$0 = `$1`", arg.first, arg.second);
                 }
+                if (arg.is_identifier) {
+                  return absl::Substitute("$0 = $1", arg.first, arg.second);
+                }
                 return absl::Substitute("$0 = \"$1\"", arg.first, arg.second);
               },
               [](const AttributeData::IntKeyValueArgument& arg) {
@@ -1235,11 +1238,13 @@ bool TypeVariableTypeAnnotation::IsGeneric() const {
 MemberTypeAnnotation::MemberTypeAnnotation(Module* owner, Span span,
                                            const TypeAnnotation* struct_type,
                                            std::string_view member_name,
-                                           bool use_wrapped_type_if_proc_state)
+                                           bool use_wrapped_type_if_proc_state,
+                                           bool is_colon_ref)
     : TypeAnnotation(owner, span, kAnnotationKind),
       struct_type_(struct_type),
       member_name_(member_name),
-      use_wrapped_type_if_proc_state_(use_wrapped_type_if_proc_state) {}
+      use_wrapped_type_if_proc_state_(use_wrapped_type_if_proc_state),
+      is_colon_ref_(is_colon_ref) {}
 
 std::string MemberTypeAnnotation::ToString() const {
   return absl::Substitute("MemberTypeAnnotation: $0.$1",
@@ -2005,6 +2010,10 @@ std::string FormatMacro::ToStringInternal() const {
   }
   if (verbosity_.has_value()) {
     absl::StrAppendFormat(&result, "%s, ", (*verbosity_)->ToString());
+  }
+  if (macro_ == "emit_cells!") {
+    absl::StrAppend(&result, FormatArgs(), ")");
+    return result;
   }
   absl::StrAppend(&result, "\"");
   for (const auto& step : format_) {

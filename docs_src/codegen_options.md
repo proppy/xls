@@ -285,7 +285,10 @@ estimation refinements in XLS. For now, FDO is disabled by default
 
 Some names can be set at codegen via the following flags:
 
--   `--module_name=...` sets the name of the generated verilog module.
+-   `--module_name=...` sets the name of the generated verilog module. The
+    effective module name must be a valid SystemVerilog identifier (not a
+    Verilog/SystemVerilog keyword or containing invalid characters); otherwise
+    codegen returns an error.
 -   `--output_port_name=....` sets the name of the output port for functions.
 -   For functions, `--input_valid_signal=...` and `--output_valid_signal=...`
     adds and sets the name of valid signals when `--generator` is set to
@@ -433,6 +436,11 @@ string. These format strings use placeholders to fill in relevant information.
     `multp` block fill the concatenated output expected by XLS.
 
 # I/O Behavior
+
+For procs, streaming channels with `ready_valid` flow control follow standard
+ready/valid (AXI-Stream) stability semantics: once `valid` is asserted, both
+`valid` and `data` must remain stable until `ready` is asserted in the same
+cycle to complete the transaction.
 
 -   `--flop_inputs` and `--flop_outputs` control if inputs and outputs should be
     flopped respectively. These flags are only used by the pipeline generator.

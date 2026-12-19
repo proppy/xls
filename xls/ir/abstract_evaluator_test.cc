@@ -506,6 +506,17 @@ TYPED_TEST(AbstractEvaluatorTest, SubWithSignedUnderflow) {
   }
 }
 
+TYPED_TEST(AbstractEvaluatorTest, SignedAddSubOverflowZeroBit) {
+  typename TestFixture::Evaluator eval;
+  auto empty = ToBoxedVector(UBits(0, 0));
+  auto add = eval.AddWithSignedOverflow(empty, empty);
+  EXPECT_TRUE(add.result.empty());
+  EXPECT_FALSE(add.overflow.value);
+  auto sub = eval.SubWithSignedUnderflow(empty, empty);
+  EXPECT_TRUE(sub.result.empty());
+  EXPECT_FALSE(sub.overflow.value);
+}
+
 template <bool kIsITEFundamentalArg>
 void SubWithSignedUnderflowFuzz(int8_t lhs, int8_t rhs) {
   TestAbstractEvaluator<kIsITEFundamentalArg> eval;
@@ -561,6 +572,11 @@ TYPED_TEST(AbstractEvaluatorTest, Neg) {
   a = SBits(0, 32);
   b = FromBoxedVector(eval.Neg(ToBoxedVector(a)));
   EXPECT_EQ(b.ToInt64().value(), 0);
+}
+
+TYPED_TEST(AbstractEvaluatorTest, AbsZeroBit) {
+  typename TestFixture::Evaluator eval;
+  EXPECT_TRUE(eval.Abs(ToBoxedVector(UBits(0, 0))).empty());
 }
 
 TYPED_TEST(AbstractEvaluatorTest, UMul) {
@@ -733,6 +749,13 @@ TYPED_TEST(AbstractEvaluatorTest, Gate) {
   b = UBits(4, 8);
   c = FromBoxedVector(eval.Gate(BoxedBool{false}, ToBoxedVector(b)));
   EXPECT_EQ(c.ToUint64().value(), 0);
+}
+
+TYPED_TEST(AbstractEvaluatorTest, GateZeroBit) {
+  typename TestFixture::Evaluator eval;
+  Bits empty = UBits(0, 0);
+  EXPECT_TRUE(eval.Gate(BoxedBool{true}, ToBoxedVector(empty)).empty());
+  EXPECT_TRUE(eval.Gate(BoxedBool{false}, ToBoxedVector(empty)).empty());
 }
 
 TYPED_TEST(AbstractEvaluatorTest, SDiv) {
@@ -917,6 +940,49 @@ TYPED_TEST(AbstractEvaluatorTest, SMul) {
   EXPECT_EQ(c.ToInt64().value(), 8128);
 }
 
+TYPED_TEST(AbstractEvaluatorTest, SignExtendZeroBit) {
+  typename TestFixture::Evaluator eval;
+  Bits empty = UBits(0, 0);
+  EXPECT_TRUE(eval.SignExtend(ToBoxedVector(empty), 0).empty());
+  EXPECT_EQ(FromBoxedVector(eval.SignExtend(ToBoxedVector(empty), 4)),
+            UBits(0, 4));
+}
+
+TYPED_TEST(AbstractEvaluatorTest, SMulZeroBit) {
+  typename TestFixture::Evaluator eval;
+  Bits empty = UBits(0, 0);
+  Bits neg = SBits(-3, 4);
+  Bits zero = SBits(0, 4);
+
+  EXPECT_TRUE(eval.SMul(ToBoxedVector(empty), ToBoxedVector(empty)).empty());
+  EXPECT_EQ(
+      FromBoxedVector(eval.SMul(ToBoxedVector(empty), ToBoxedVector(neg))),
+      UBits(0, 4));
+  EXPECT_EQ(
+      FromBoxedVector(eval.SMul(ToBoxedVector(neg), ToBoxedVector(empty))),
+      UBits(0, 4));
+
+  auto ovf_empty =
+      eval.SMulWithOverflow(ToBoxedVector(empty), ToBoxedVector(empty), 0);
+  EXPECT_TRUE(ovf_empty.result.empty());
+  EXPECT_FALSE(ovf_empty.overflow.value);
+
+  auto ovf_widen =
+      eval.SMulWithOverflow(ToBoxedVector(empty), ToBoxedVector(neg), 6);
+  EXPECT_EQ(FromBoxedVector(ovf_widen.result), UBits(0, 6));
+  EXPECT_FALSE(ovf_widen.overflow.value);
+
+  auto ovf_zero_width_nonzero =
+      eval.SMulWithOverflow(ToBoxedVector(neg), ToBoxedVector(neg), 0);
+  EXPECT_TRUE(ovf_zero_width_nonzero.result.empty());
+  EXPECT_TRUE(ovf_zero_width_nonzero.overflow.value);
+
+  auto ovf_zero_width_zero =
+      eval.SMulWithOverflow(ToBoxedVector(neg), ToBoxedVector(zero), 0);
+  EXPECT_TRUE(ovf_zero_width_zero.result.empty());
+  EXPECT_FALSE(ovf_zero_width_zero.overflow.value);
+}
+
 TYPED_TEST(AbstractEvaluatorTest, SLessThan) {
   typename TestFixture::Evaluator eval;
   for (int a = -4; a <= 3; ++a) {
@@ -954,6 +1020,13 @@ TYPED_TEST(AbstractEvaluatorTest, SLessThan) {
   a = SBits(0, 32);
   b = SBits(-16, 32);
   EXPECT_EQ(eval.SLessThan(ToBoxedVector(a), ToBoxedVector(b)).value, 0);
+}
+
+TYPED_TEST(AbstractEvaluatorTest, SLessThanZeroBit) {
+  typename TestFixture::Evaluator eval;
+  Bits empty = UBits(0, 0);
+  EXPECT_FALSE(
+      eval.SLessThan(ToBoxedVector(empty), ToBoxedVector(empty)).value);
 }
 
 TYPED_TEST(AbstractEvaluatorTest, PrioritySelect) {
@@ -1022,6 +1095,33 @@ TYPED_TEST(AbstractEvaluatorTest, Select) {
   test_it(UBits(1, 1), {0, 1, 2, 3}, 9);
   test_it(UBits(3, 2), {0, 1, 2, 3, 4});
   test_it(UBits(3, 2), {0, 1, 2, 3, 4}, 9);
+}
+
+TYPED_TEST(AbstractEvaluatorTest, SelectEmptyCasesWideSelector) {
+  typename TestFixture::Evaluator eval;
+  const Bits default_bits = UBits(0x12345678, 32);
+  const std::vector<BoxedBool> default_val = ToBoxedVector(default_bits);
+  const std::vector<absl::Span<const BoxedBool>> empty_cases;
+
+  for (const Bits& selector :
+       {UBits(0, 64), Bits::AllOnes(64), UBits(0, 128)}) {
+    EXPECT_EQ(default_bits,
+              FromBoxedVector(eval.Select(ToBoxedVector(selector), empty_cases,
+                                          absl::MakeConstSpan(default_val))));
+  }
+}
+
+TYPED_TEST(AbstractEvaluatorTest, SelectEmptyCasesNarrowSelector) {
+  typename TestFixture::Evaluator eval;
+  const Bits default_bits = UBits(0x12345678, 32);
+  const std::vector<BoxedBool> default_val = ToBoxedVector(default_bits);
+  const std::vector<absl::Span<const BoxedBool>> empty_cases;
+
+  for (const Bits& selector : {UBits(0, 0), UBits(0, 1), UBits(5, 8)}) {
+    EXPECT_EQ(default_bits,
+              FromBoxedVector(eval.Select(ToBoxedVector(selector), empty_cases,
+                                          absl::MakeConstSpan(default_val))));
+  }
 }
 
 TYPED_TEST(AbstractEvaluatorTest, Shift) {
@@ -1216,6 +1316,32 @@ TEST(AbstractEvaluatorFuzzTest, DecodeMatchesReferenceRegression) {
   DecodeMatchesReferenceITE(UBits(1, 1), kMaxDecodeWidth);
   DecodeMatchesReferenceNormal(UBits(1, 100), kMaxDecodeWidth);
   DecodeMatchesReferenceITE(UBits(1, 100), kMaxDecodeWidth);
+}
+
+TYPED_TEST(AbstractEvaluatorTest, EmptyInputs) {
+  typename TestFixture::Evaluator eval;
+  const std::vector<BoxedBool> empty;
+
+  EXPECT_TRUE(eval.Concat({}).empty());
+  EXPECT_EQ(eval.ULessThan(empty, empty), eval.Zero());
+
+  auto one_hot = eval.OneHotMsbToLsb(empty);
+  ASSERT_EQ(one_hot.size(), 1);
+  EXPECT_EQ(one_hot[0], eval.One());
+
+  auto divmod = eval.UDivMod(empty, empty);
+  EXPECT_TRUE(divmod.quotient.empty());
+  EXPECT_TRUE(divmod.remainder.empty());
+
+  // Single-case PrioritySelect with selector_can_be_zero=false strips the sole
+  // selector element before the reverse loop.
+  std::vector<BoxedBool> sel = {eval.One()};
+  std::vector<BoxedBool> case0 = ToBoxedVector(UBits(0b1010, 4));
+  std::vector<BoxedBool> def = ToBoxedVector(UBits(0b0101, 4));
+  std::vector<absl::Span<const BoxedBool>> cases = {case0};
+  EXPECT_EQ(FromBoxedVector(eval.PrioritySelect(
+                sel, cases, /*selector_can_be_zero=*/false, def)),
+            UBits(0b1010, 4));
 }
 
 }  // namespace

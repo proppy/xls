@@ -1638,6 +1638,13 @@ TEST(IntervalOpsTest, XorIdentity) {
   EXPECT_EQ(interval_ops::Xor(test_set, identity), test_set);
 }
 
+TEST(IntervalOpsTest, ZeroBitBitwiseOps) {
+  IntervalSet zero_bits = IntervalSet::Maximal(0);
+  EXPECT_EQ(interval_ops::And(zero_bits, zero_bits), zero_bits);
+  EXPECT_EQ(interval_ops::Or(zero_bits, zero_bits), zero_bits);
+  EXPECT_EQ(interval_ops::Xor(zero_bits, zero_bits), zero_bits);
+}
+
 TEST(IntervalOpsTest, OneHot) {
   IntervalSet test_set1 = FromRanges(
       {{130, 138}, {120, 128}, {90, 98}, {80, 88}, {40, 58}, {10, 28}}, 8);
@@ -1733,6 +1740,53 @@ TEST(IntervalOpsTest, ReduceIntervalFragmentation) {
   // behavior is complicated and we don't want to force particular choices with
   // this test.
   EXPECT_FALSE(result.Covers(UBits(7, 8)));
+}
+
+TEST(IntervalOpsTest, ConcatEmptyAndZeroBit) {
+  IntervalSet empty_concat = Concat({IntervalSet::Maximal(8), IntervalSet(4)});
+  EXPECT_EQ(empty_concat.BitCount(), 12);
+  EXPECT_TRUE(empty_concat.IsEmpty());
+
+  IntervalSet zero_empty = Concat({});
+  EXPECT_EQ(zero_empty.BitCount(), 0);
+  EXPECT_EQ(zero_empty, IntervalSet::Precise(Bits(0)));
+
+  IntervalSet zero_arg = Concat({IntervalSet::Maximal(0)});
+  EXPECT_EQ(zero_arg.BitCount(), 0);
+  EXPECT_EQ(zero_arg, IntervalSet::Precise(Bits(0)));
+}
+
+TEST(IntervalOpsTest, EmptyInputsPropagateForUDivSMulSDiv) {
+  IntervalSet zero = IntervalSet::Precise(UBits(0, 8));
+  IntervalSet empty(8);
+
+  EXPECT_EQ(UDiv(empty, zero), IntervalSet(8));
+  EXPECT_EQ(UDiv(zero, empty), IntervalSet(8));
+  EXPECT_EQ(SMul(empty, zero, 8), IntervalSet(8));
+  EXPECT_EQ(SMul(zero, empty, 8), IntervalSet(8));
+  EXPECT_EQ(SDiv(empty, zero), IntervalSet(8));
+  EXPECT_EQ(SDiv(zero, empty), IntervalSet(8));
+}
+
+TEST(IntervalOpsTest, ZeroBitSLtReturnsFalse) {
+  EXPECT_EQ(SLt(IntervalSet::Maximal(0), IntervalSet::Maximal(0)),
+            IntervalSet::Precise(UBits(0, 1)));
+}
+
+TEST(IntervalOpsTest, CoversTernarySingleDifferingLsb) {
+  // Bounds differ only at the LSB, so CoversTernary's trailing subspan `t` is
+  // empty. Leaving the MSB unknown prevents the `IsFullyKnown` early return so
+  // both `could_be_ge` (x == 0, proper) and `could_be_le` (x == 1, proper) run
+  // with `t.empty()`.
+  Interval interval(UBits(0b10, 2), UBits(0b11, 2));
+  EXPECT_TRUE(CoversTernary(
+      interval, {TernaryValue::kKnownZero, TernaryValue::kUnknown}));
+  EXPECT_TRUE(CoversTernary(interval,
+                            {TernaryValue::kKnownOne, TernaryValue::kUnknown}));
+  EXPECT_TRUE(CoversTernary(interval,
+                            {TernaryValue::kUnknown, TernaryValue::kKnownOne}));
+  EXPECT_FALSE(CoversTernary(
+      interval, {TernaryValue::kUnknown, TernaryValue::kKnownZero}));
 }
 
 }  // namespace

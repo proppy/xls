@@ -15,6 +15,7 @@
 #include "xls/dslx/frontend/parser.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -66,6 +67,7 @@
 #include "xls/ir/code_template.h"
 #include "xls/ir/foreign_function.h"
 #include "xls/ir/foreign_function_data.pb.h"
+#include "xls/ir/format_preference.h"
 #include "xls/ir/format_strings.h"
 #include "xls/ir/name_uniquer.h"
 
@@ -295,7 +297,7 @@ void LoadParametricBindings(const StructDefBase& struct_or_proc,
                             Bindings& bindings) {
   for (const ParametricBinding* binding :
        struct_or_proc.parametric_bindings()) {
-    bindings.Add(binding->identifier(), binding->name_def());
+    bindings.AddParametricBinding(binding->name_def());
   }
 }
 
@@ -488,13 +490,7 @@ absl::StatusOr<std::unique_ptr<Module>> Parser::ParseModule(
     std::string name(it.first);
     bindings->Add(name, module_->GetOrCreateBuiltinNameDef(name));
   }
-  if (builtin_stubs != nullptr) {
-    for (const std::string& name : GetIoObjectBuiltins()) {
-      XLS_ASSIGN_OR_RETURN(StructDef * struct_def,
-                           builtin_stubs->GetMemberOrError<StructDef>(name));
-      bindings->Add(name, struct_def);
-    }
-  }
+  bool io_objects_bound = false;
 
 #define ADD_SIZED_TYPE_KEYWORD(__enum, __caps, __str) \
   bindings->Add(__str, module_->GetOrCreateBuiltinNameDef(__str));
@@ -543,6 +539,28 @@ absl::StatusOr<std::unique_ptr<Module>> Parser::ParseModule(
       XLS_ASSIGN_OR_RETURN(bool dropped_bang, TryDropToken(TokenKind::kBang));
       if (dropped_bang) {
         XLS_RETURN_IF_ERROR(ParseModuleAttribute());
+        if (!io_objects_bound && builtin_stubs != nullptr &&
+            module_->attributes().contains(ModuleAttribute::kIoObjects)) {
+          for (const std::string& name : GetIoObjectBuiltins()) {
+            if (bindings->HasName(name)) {
+              return ParseErrorStatus(
+                  hash->span(),
+                  absl::StrFormat("`#![feature(io_objects)]` conflicts with "
+                                  "existing definition of `%s`",
+                                  name));
+            }
+            if (std::optional<EnumDef*> enum_def =
+                    builtin_stubs->GetMember<EnumDef>(name)) {
+              bindings->Add(name, *enum_def);
+              continue;
+            }
+            XLS_ASSIGN_OR_RETURN(
+                StructDef * struct_def,
+                builtin_stubs->GetMemberOrError<StructDef>(name));
+            bindings->Add(name, struct_def);
+          }
+          io_objects_bound = true;
+        }
         continue;
       }
 
@@ -911,9 +929,17 @@ Parser::ParseAttributeArguments() {
       XLS_ASSIGN_OR_RETURN(Token rhs, PopToken());
       if (rhs.kind() == TokenKind::kString ||
           rhs.kind() == TokenKind::kBacktickString) {
-        result.push_back(AttributeData::StringKeyValueArgument(
-            lhs.GetStringValue(), rhs.GetStringValue(),
-            rhs.kind() == TokenKind::kBacktickString));
+        result.push_back(AttributeData::StringKeyValueArgument{
+            .first = lhs.GetStringValue(),
+            .second = rhs.GetStringValue(),
+            .is_backticked = rhs.kind() == TokenKind::kBacktickString,
+            .is_identifier = false});
+      } else if (rhs.kind() == TokenKind::kIdentifier) {
+        result.push_back(AttributeData::StringKeyValueArgument{
+            .first = lhs.GetStringValue(),
+            .second = rhs.GetStringValue(),
+            .is_backticked = false,
+            .is_identifier = true});
       } else if (rhs.kind() == TokenKind::kNumber) {
         absl::StatusOr<int64_t> int_value = rhs.GetValueAsInt64();
         if (!int_value.ok()) {
@@ -1021,6 +1047,53 @@ absl::Status Parser::ValidateOptionalDomainsAttribute(
             "The '%s' attribute only accepts an optional 'domains' argument "
             "that is a backtick-quoted DSLX string.",
             AttributeKindToString(attribute.attribute_kind())));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status Parser::ValidateTabulateAttribute(const Attribute& attribute) {
+  if (attribute.args().empty()) {
+    return absl::OkStatus();
+  }
+  bool seen_domains = false;
+  bool seen_row_md_fn = false;
+  bool seen_headers = false;
+  for (const AttributeData::Argument& arg : attribute.args()) {
+    if (const auto* kv =
+            std::get_if<AttributeData::StringKeyValueArgument>(&arg)) {
+      if (kv->first == "domains" && kv->is_backticked) {
+        if (seen_domains) {
+          return ParseErrorStatus(
+              *attribute.GetSpan(),
+              "Duplicate 'domains' argument in 'tabulate' attribute.");
+        }
+        seen_domains = true;
+        continue;
+      }
+      if (kv->first == "row_md_fn" && kv->is_identifier) {
+        if (seen_row_md_fn) {
+          return ParseErrorStatus(
+              *attribute.GetSpan(),
+              "Duplicate 'row_md_fn' argument in 'tabulate' attribute.");
+        }
+        seen_row_md_fn = true;
+        continue;
+      }
+      if (kv->first == "headers" && !kv->is_backticked && !kv->is_identifier) {
+        if (seen_headers) {
+          return ParseErrorStatus(
+              *attribute.GetSpan(),
+              "Duplicate 'headers' argument in 'tabulate' attribute.");
+        }
+        seen_headers = true;
+        continue;
+      }
+    }
+    return ParseErrorStatus(
+        *attribute.GetSpan(),
+        "The 'tabulate' attribute only accepts optional 'domains' "
+        "(backtick-quoted DSLX string), 'row_md_fn' (identifier), and "
+        "'headers' (quoted string) arguments.");
   }
   return absl::OkStatus();
 }
@@ -1150,7 +1223,7 @@ absl::StatusOr<ModuleMember> Parser::ApplyFunctionAttributes(
       }
 
       case AttributeKind::kTabulate:
-        XLS_RETURN_IF_ERROR(ValidateOptionalDomainsAttribute(*next));
+        XLS_RETURN_IF_ERROR(ValidateTabulateAttribute(*next));
         tabulate_attribute = next;
         break;
 
@@ -1363,7 +1436,8 @@ absl::StatusOr<ModuleMember> Parser::ApplyProcAttributes(
         auto* arg = std::get_if<AttributeData::StringKeyValueArgument>(
             &next->args()[0]);
         if (!arg || next->args().size() > 1 ||
-            arg->first != "expected_fail_label") {
+            arg->first != "expected_fail_label" || arg->is_identifier ||
+            arg->is_backticked) {
           return ParseErrorStatus(*next->GetSpan(),
                                   "#[test_proc] attribute only supports "
                                   "expected_fail_label as an argument.");
@@ -1554,6 +1628,7 @@ absl::StatusOr<TypeAlias*> Parser::ParseTypeAlias(const Pos& start_pos,
                                                   Bindings& bindings) {
   XLS_RETURN_IF_ERROR(DropKeywordOrError(Keyword::kType));
   XLS_ASSIGN_OR_RETURN(NameDef * name_def, ParseNameDefNoBind());
+  XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name_def, bindings));
   XLS_RETURN_IF_ERROR(DropTokenOrError(TokenKind::kEquals));
   XLS_ASSIGN_OR_RETURN(TypeAnnotation * type, ParseTypeAnnotation(bindings));
   XLS_RETURN_IF_ERROR(DropTokenOrError(TokenKind::kSemi));
@@ -1595,9 +1670,8 @@ absl::StatusOr<TypeRefOrAnnotation> Parser::ParseTypeRef(Bindings& bindings,
   if (peek_is_double_colon) {
     return ParseModTypeRef(bindings, tok);
   }
-  XLS_ASSIGN_OR_RETURN(
-      BoundNode type_def,
-      bindings.ResolveNodeOrError(*tok.GetValue(), tok.span(), file_table()));
+  XLS_ASSIGN_OR_RETURN(BoundNode type_def,
+                       ResolveNodeWithIoObjectsCheck(bindings, tok));
   if (std::holds_alternative<NameDef*>(type_def)) {
     NameDef* name_def = std::get<NameDef*>(type_def);
     if (dynamic_cast<GenericTypeAnnotation*>(name_def->definer())) {
@@ -1617,14 +1691,6 @@ absl::StatusOr<TypeRefOrAnnotation> Parser::ParseTypeRef(Bindings& bindings,
             "Expected a type, but identifier '%s' doesn't resolve to "
             "a type, it resolved to a %s",
             *tok.GetValue(), BoundNodeGetTypeString(type_def)));
-  }
-
-  if (!parse_fn_stubs_ &&
-      !module_->attributes().contains(ModuleAttribute::kIoObjects) &&
-      GetIoObjectBuiltins().contains(*tok.GetValue())) {
-    return ParseErrorStatus(
-        tok.span(), absl::StrFormat("`%s` requires #![feature(io_objects)]",
-                                    *tok.GetValue()));
   }
 
   XLS_ASSIGN_OR_RETURN(TypeDefinition type_definition,
@@ -1813,11 +1879,26 @@ absl::StatusOr<NameRef*> Parser::ParseNameRef(Bindings& bindings,
         tok->span(), "Wildcard pattern `_` cannot be used as a reference");
   }
 
-  XLS_ASSIGN_OR_RETURN(
-      BoundNode bn,
-      bindings.ResolveNodeOrError(*tok->GetValue(), tok->span(), file_table()));
+  XLS_ASSIGN_OR_RETURN(BoundNode bn,
+                       ResolveNodeWithIoObjectsCheck(bindings, *tok));
   AnyNameDef name_def = BoundNodeToAnyNameDef(bn);
   return module_->Make<NameRef>(tok->span(), *tok->GetValue(), name_def);
+}
+
+absl::StatusOr<BoundNode> Parser::ResolveNodeWithIoObjectsCheck(
+    const Bindings& bindings, const Token& tok) {
+  if (std::optional<BoundNode> bn = bindings.ResolveNode(*tok.GetValue());
+      bn.has_value()) {
+    return *bn;
+  }
+  if (!parse_fn_stubs_ &&
+      !module_->attributes().contains(ModuleAttribute::kIoObjects) &&
+      GetIoObjectBuiltins().contains(*tok.GetValue())) {
+    return ParseErrorStatus(
+        tok.span(), absl::StrFormat("`%s` requires #![feature(io_objects)]",
+                                    *tok.GetValue()));
+  }
+  return bindings.ResolveNodeOrError(*tok.GetValue(), tok.span(), file_table());
 }
 
 absl::StatusOr<ColonRef*> Parser::ParseColonRef(Bindings& bindings,
@@ -1948,9 +2029,10 @@ absl::StatusOr<Expr*> Parser::ParseCastOrEnumRefOrStructInstanceOrToken(
     }
   }
   XLS_ASSIGN_OR_RETURN(bool peek_is_oparen, PeekTokenIs(TokenKind::kOParen));
-  if (peek_is_oparen) {
-    // Looks like a built-in function call with name overlapping with a type;
-    // probably `token()`.
+  // Looks like a built-in function call with name overlapping with a type;
+  // probably `token()`. Don't take this path if it would drop parametrics.
+  if (peek_is_oparen &&
+      (type_ref == nullptr || type_ref->parametrics().empty())) {
     return ParseNameRef(bindings, &tok);
   }
   return ParseCast(bindings, type);
@@ -2062,8 +2144,23 @@ absl::StatusOr<NameDef*> Parser::ParseNameDefNoBind() {
 
 absl::StatusOr<NameDef*> Parser::ParseNameDef(Bindings& bindings) {
   XLS_ASSIGN_OR_RETURN(NameDef * name_def, ParseNameDefNoBind());
+  XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name_def, bindings));
   bindings.Add(name_def->identifier(), name_def);
   return name_def;
+}
+
+absl::Status Parser::CheckForParametricShadowing(
+    const NameDef* name_def, const Bindings& bindings) const {
+  if (const NameDef* parametric =
+          bindings.GetParametricBinding(name_def->identifier());
+      parametric != nullptr) {
+    return ParseErrorStatus(
+        name_def->span(),
+        absl::StrFormat("Cannot shadow parametric binding `%s` defined at %s",
+                        name_def->identifier(),
+                        parametric->span().ToString(file_table())));
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<PatternTree> Parser::ParseNameDefPattern(Bindings& bindings) {
@@ -2596,6 +2693,7 @@ absl::StatusOr<UseTreeEntry*> Parser::ParseUseTreeEntry(Bindings& bindings) {
     // subsequent level.
     XLS_ASSIGN_OR_RETURN(NameDef * name_def, TokenToNameDef(tok));
     auto* use_tree_entry = module_->Make<UseTreeEntry>(name_def, tok.span());
+    XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name_def, bindings));
     bindings.Add(name_def->identifier(), use_tree_entry);
     name_def->set_definer(use_tree_entry);
     return use_tree_entry;
@@ -2677,6 +2775,7 @@ absl::StatusOr<Import*> Parser::ParseImport(Bindings& bindings) {
     alias = name_def->identifier();
   } else {
     XLS_ASSIGN_OR_RETURN(name_def, TokenToNameDef(toks.back()));
+    XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name_def, bindings));
   }
 
   if (std::optional<ModuleMember*> existing_member =
@@ -2710,6 +2809,7 @@ absl::StatusOr<Function*> Parser::ParseFunctionInternal(
   // parsed; this prevents self-references inside the signature (e.g., in
   // return type or parametric defaults).
   XLS_ASSIGN_OR_RETURN(NameDef * name_def, ParseNameDefNoBind());
+  XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name_def, outer_bindings));
 
   Bindings bindings(&outer_bindings);
   bindings.NoteFunctionScoped();
@@ -2824,6 +2924,14 @@ absl::StatusOr<Expr*> Parser::ParseTermLhs(Bindings& outer_bindings,
   bool peek_is_kw_out = peek->IsKeyword(Keyword::kOut);
   bool peek_is_kw_self = peek->IsKeyword(Keyword::kSelf);
 
+  // `mod::member` of a `use`-bound module parses like one of an import.
+  bool peek_is_bare_use_bound_name = false;
+  if (peek->kind() == TokenKind::kIdentifier &&
+      outer_bindings.ResolveNodeIsUseBound(*peek->GetValue())) {
+    XLS_ASSIGN_OR_RETURN(const Token* peek_1, PeekToken(1));
+    peek_is_bare_use_bound_name = peek_1->kind() != TokenKind::kDoubleColon;
+  }
+
   Expr* lhs = nullptr;
   if (peek->IsKindIn({TokenKind::kNumber, TokenKind::kCharacter}) ||
       peek->IsKeywordIn({Keyword::kTrue, Keyword::kFalse})) {
@@ -2859,6 +2967,23 @@ absl::StatusOr<Expr*> Parser::ParseTermLhs(Bindings& outer_bindings,
     // my_struct as a type
     XLS_ASSIGN_OR_RETURN(lhs, ParseCastOrEnumRefOrStructInstanceOrToken(
                                   outer_bindings, restrictions));
+  } else if (peek_is_bare_use_bound_name) {
+    // A `use`-bound name may be a type or a value, which is not known until
+    // the import resolves. Try parsing as type and fall back to parsing as
+    // value.
+    VLOG(5) << "ParseTerm, kind is identifier bound by `use`";
+    Transaction use_type_txn(this, &outer_bindings);
+    absl::StatusOr<Expr*> as_type = ParseCastOrEnumRefOrStructInstanceOrToken(
+        *use_type_txn.bindings(), restrictions);
+    if (as_type.ok()) {
+      use_type_txn.Commit();
+      lhs = *as_type;
+    } else {
+      use_type_txn.Rollback();
+      XLS_ASSIGN_OR_RETURN(auto name_or_colon_ref,
+                           ParseNameOrColonRef(outer_bindings));
+      lhs = ToExprNode(name_or_colon_ref);
+    }
   } else if (peek->kind() == TokenKind::kIdentifier || peek_is_kw_in ||
              peek_is_kw_out || peek_is_kw_self) {
     VLOG(5) << "ParseTerm, kind is identifier but not a known type";
@@ -3378,14 +3503,42 @@ absl::StatusOr<Expr*> Parser::BuildAssertFmtMacro(
                                     args, condition);
 }
 
+absl::StatusOr<Expr*> Parser::BuildEmitCellsMacro(
+    const Span& span, std::string_view name, std::vector<Expr*> args,
+    const std::vector<ExprOrType>& parametrics) {
+  if (!parametrics.empty()) {
+    return ParseErrorStatus(
+        span, absl::Substitute("$0 macro does not expect parametric arguments.",
+                               name));
+  }
+  if (args.empty()) {
+    return ParseErrorStatus(
+        span,
+        absl::Substitute("$0 macro must have at least 1 argument.", name));
+  }
+  std::vector<FormatStep> steps;
+  steps.reserve(args.size() * 2 - 1);
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) {
+      steps.push_back(std::string("|"));
+    }
+    steps.push_back(FormatPreference::kDefault);
+  }
+  return module_->Make<FormatMacro>(span, std::string(name), std::move(steps),
+                                    std::move(args));
+}
+
 absl::StatusOr<Expr*> Parser::BuildMacroOrInvocation(
     const Span& span, Bindings& bindings, Expr* callee, std::vector<Expr*> args,
     std::vector<ExprOrType> parametrics) {
   if (auto* name_ref = dynamic_cast<NameRef*>(callee)) {
     if (auto* builtin = TryGet<BuiltinNameDef*>(name_ref->name_def())) {
       std::string name = builtin->identifier();
-      if (name == "trace_fmt!") {
+      if (name == "trace_fmt!" || name == "emit_fmt!") {
         return BuildFormatMacro(span, name, args, parametrics);
+      }
+      if (name == "emit_cells!") {
+        return BuildEmitCellsMacro(span, name, args, parametrics);
       }
       if (name == kAssertFmtMacroIdentifier) {
         return BuildAssertFmtMacro(span, name, args, parametrics);
@@ -4445,6 +4598,14 @@ absl::StatusOr<Let*> Parser::ParseLet(Bindings& bindings) {
               "Constant definitions can not use destructuring assignment: %s",
               PatternToString(*pattern)));
     }
+    // Constant definitions cannot use wildcards.
+    if (GetPatternNameDefs(*pattern).empty()) {
+      return ParseErrorStatus(
+          GetPatternSpan(*pattern),
+          absl::StrFormat(
+              "Constant definitions cannot use wildcard pattern: %s",
+              PatternToString(*pattern)));
+    }
   }
 
   XLS_ASSIGN_OR_RETURN(bool dropped_colon, TryDropToken(TokenKind::kColon));
@@ -4524,6 +4685,7 @@ absl::StatusOr<std::variant<EnumDef*, SumDef*>> Parser::ParseEnumDef(
   // We don't bind the enum's name until the end to prevent recursive references
   // to itself in its body.
   XLS_ASSIGN_OR_RETURN(NameDef * name_def, ParseNameDefNoBind());
+  XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name_def, bindings));
 
   Bindings enum_bindings(&bindings);
 
@@ -4871,6 +5033,7 @@ absl::StatusOr<ProcMember*> Parser::ParseProcMember(
     std::optional<ChannelStrictness> strictness,
     std::optional<FlowControl> flow_control) {
   XLS_ASSIGN_OR_RETURN(NameDef * name, TokenToNameDef(identifier_tok));
+  XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name, bindings));
   XLS_RETURN_IF_ERROR(DropTokenOrError(TokenKind::kColon, /*start=*/nullptr,
                                        "Expect type annotation on parameters"));
   XLS_ASSIGN_OR_RETURN(TypeAnnotation * type, ParseTypeAnnotation(bindings));
@@ -5289,9 +5452,18 @@ absl::StatusOr<StatementBlock*> Parser::ParseBlockExpression(Bindings& bindings,
 
 absl::StatusOr<std::vector<ParametricBinding*>> Parser::ParseParametricBindings(
     Bindings& bindings) {
+  absl::flat_hash_set<std::string> seen;
   auto parse_parametric_binding =
-      [this, &bindings]() -> absl::StatusOr<ParametricBinding*> {
-    XLS_ASSIGN_OR_RETURN(NameDef * name_def, ParseNameDef(bindings));
+      [this, &bindings, &seen]() -> absl::StatusOr<ParametricBinding*> {
+    XLS_ASSIGN_OR_RETURN(NameDef * name_def, ParseNameDefNoBind());
+    if (!seen.insert(name_def->identifier()).second) {
+      return ParseErrorStatus(
+          name_def->span(),
+          absl::StrFormat("Duplicate parametric binding: `%s`",
+                          name_def->identifier()));
+    }
+    XLS_RETURN_IF_ERROR(CheckForParametricShadowing(name_def, bindings));
+    bindings.AddParametricBinding(name_def);
     XLS_RETURN_IF_ERROR(
         DropTokenOrError(TokenKind::kColon, /*start=*/nullptr,
                          "Expect type annotation on parametric"));
@@ -5330,20 +5502,8 @@ absl::StatusOr<std::vector<ParametricBinding*>> Parser::ParseParametricBindings(
     return module_->Make<ParametricBinding>(name_def, type,
                                             default_expr_or_type);
   };
-  XLS_ASSIGN_OR_RETURN(std::vector<ParametricBinding*> parametric_bindings,
-                       ParseCommaSeq<ParametricBinding*>(
-                           parse_parametric_binding, TokenKind::kCAngle));
-  absl::flat_hash_map<std::string, ParametricBinding*> seen;
-  for (ParametricBinding* binding : parametric_bindings) {
-    if (seen.contains(binding->name_def()->identifier())) {
-      return ParseErrorStatus(
-          binding->name_def()->span(),
-          absl::StrFormat("Duplicate parametric binding: `%s`",
-                          binding->name_def()->identifier()));
-    }
-    seen[binding->name_def()->identifier()] = binding;
-  }
-  return parametric_bindings;
+  return ParseCommaSeq<ParametricBinding*>(parse_parametric_binding,
+                                           TokenKind::kCAngle);
 }
 
 absl::StatusOr<ExprOrType> Parser::ParseParametricArg(Bindings& bindings) {

@@ -2630,7 +2630,8 @@ absl::StatusOr<llvm::Value*> HandleMulp(PartialProductOp* mul,
                                   b.CreateIntCast(rhs, llvm_result_element_type,
                                                   /*isSigned=*/is_signed)),
                       llvm_result_element_type, /*isSigned=*/false);
-  llvm::Value* product_minus_offset = b.CreateSub(product, offset);
+  llvm::Value* product_minus_offset = type_converter->ClearPaddingBits(
+      b.CreateSub(product, offset), result_element_type, b);
 
   llvm::Value* output_buffer = node_context->GetOutputPtr(0);
   llvm::Value* output_element0 =
@@ -3022,9 +3023,13 @@ absl::Status IrBuilderVisitor::HandleOrReduce(BitwiseReductionOp* op) {
 absl::Status IrBuilderVisitor::HandleReverse(UnOp* reverse) {
   return HandleUnaryOp(
       reverse, [&](llvm::Value* operand, llvm::IRBuilder<>& b) {
+        if (reverse->BitCountOrDie() == 0) {
+          return static_cast<llvm::Value*>(
+              llvm::ConstantInt::get(operand->getType(), 0));
+        }
         llvm::Function* reverse_fn = llvm::Intrinsic::getOrInsertDeclaration(
             module(), llvm::Intrinsic::bitreverse, {operand->getType()});
-        // Shift right logically by native width - natural with.
+        // Shift right logically by native width - natural width.
         llvm::Value* result = b.CreateCall(reverse_fn, {operand});
         result = b.CreateLShr(
             result,

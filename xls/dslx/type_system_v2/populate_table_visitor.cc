@@ -40,6 +40,7 @@
 #include "absl/strings/substitute.h"
 #include "absl/types/optional_ref.h"
 #include "absl/types/variant.h"
+#include "xls/common/attribute_data.h"
 #include "xls/common/status/ret_check.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/common/visitor.h"
@@ -144,7 +145,11 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
           DoImportViaUse(typecheck_imported_module_, subject, &import_data_,
                          subject.name_def().span(), import_data_.file_table(),
                          import_data_.vfs()));
-      XLS_RET_CHECK(result.imported_member != nullptr);
+      // `use foo;` refers to a module; a later `foo::bar` ColonRef
+      // resolves separately, via `GetImportedModuleInfo()`.
+      if (result.imported_member == nullptr) {
+        continue;
+      }
       for (NameDef* name_def :
            ModuleMemberGetNameDefs(*result.imported_member)) {
         std::optional<const NameRef*> type_var =
@@ -261,11 +266,16 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
       // `SomeEnum::SOME_CONSTANT` case.
       std::variant<const NameDef*, BuiltinNameDef*> any_name_def =
           std::get<NameRef*>(node->subject())->name_def();
-      if (const NameDef** name_def = std::get_if<const NameDef*>(&any_name_def);
-          name_def && (*name_def)->definer() != nullptr &&
-          (*name_def)->definer()->kind() == AstNodeKind::kEnumDef) {
-        const auto* enum_def =
-            absl::down_cast<const EnumDef*>((*name_def)->definer());
+      const NameDef** name_def = std::get_if<const NameDef*>(&any_name_def);
+      const AstNode* subject_definer =
+          name_def != nullptr ? (*name_def)->definer() : nullptr;
+      if (std::optional<const AstNode*> resolved =
+              import_data_.ResolveUseImportedTarget(subject_definer)) {
+        subject_definer = *resolved;
+      }
+      if (name_def != nullptr && subject_definer != nullptr &&
+          subject_definer->kind() == AstNodeKind::kEnumDef) {
+        const auto* enum_def = absl::down_cast<const EnumDef*>(subject_definer);
         const TypeAnnotation* type_ref_annotation =
             module_.Make<TypeRefTypeAnnotation>(
                 (*name_def)->span(),
@@ -307,7 +317,9 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
                       struct_ref->parametrics, std::nullopt);
         return table_.SetTypeAnnotation(
             node, module_.Make<MemberTypeAnnotation>(
-                      AttrSpan(node), subject_annotation, node->attr()));
+                      AttrSpan(node), subject_annotation, node->attr(),
+                      /*use_wrapped_type_if_proc_state=*/true,
+                      /*is_colon_ref=*/true));
       }
 
       // Built-in member of a built-in type case, like `u32::ZERO`.
@@ -318,17 +330,25 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
                                  module_, builtin_name_def, node->span()));
         return table_.SetTypeAnnotation(
             node, module_.Make<MemberTypeAnnotation>(
-                      AttrSpan(node), builtin_type_annotation, node->attr()));
+                      AttrSpan(node), builtin_type_annotation, node->attr(),
+                      /*use_wrapped_type_if_proc_state=*/true,
+                      /*is_colon_ref=*/true));
       }
 
       // Built-in member of a built-in type being accessed via a type alias.
       const AstNode* definer = dynamic_cast<const NameDef*>(def)->definer();
+      if (std::optional<const AstNode*> resolved =
+              import_data_.ResolveUseImportedTarget(definer)) {
+        definer = *resolved;
+      }
       if (const auto* alias = dynamic_cast<const TypeAlias*>(definer)) {
         XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
             ToAstNode(node->subject()), &alias->type_annotation()));
         return table_.SetTypeAnnotation(
             node, module_.Make<MemberTypeAnnotation>(
-                      AttrSpan(node), &alias->type_annotation(), node->attr()));
+                      AttrSpan(node), &alias->type_annotation(), node->attr(),
+                      /*use_wrapped_type_if_proc_state=*/true,
+                      /*is_colon_ref=*/true));
       }
     }
 
@@ -357,7 +377,9 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
                       struct_ref->parametrics, std::nullopt);
         return table_.SetTypeAnnotation(
             node, module_.Make<MemberTypeAnnotation>(
-                      AttrSpan(node), subject_annotation, node->attr()));
+                      AttrSpan(node), subject_annotation, node->attr(),
+                      /*use_wrapped_type_if_proc_state=*/true,
+                      /*is_colon_ref=*/true));
       }
       XLS_ASSIGN_OR_RETURN(ModuleMember member,
                            GetPublicModuleMember(import_module->module(),
@@ -372,16 +394,20 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
           std::get<TypeRefTypeAnnotation*>(node->subject());
       XLS_RETURN_IF_ERROR(annotation->Accept(this));
       return table_.SetTypeAnnotation(
-          node, module_.Make<MemberTypeAnnotation>(AttrSpan(node), annotation,
-                                                   node->attr()));
+          node, module_.Make<MemberTypeAnnotation>(
+                    AttrSpan(node), annotation, node->attr(),
+                    /*use_wrapped_type_if_proc_state=*/true,
+                    /*is_colon_ref=*/true));
     }
 
     if (std::holds_alternative<SelfTypeAnnotation*>(node->subject())) {
       const auto* annotation = std::get<SelfTypeAnnotation*>(node->subject());
       XLS_RETURN_IF_ERROR(annotation->Accept(this));
       return table_.SetTypeAnnotation(
-          node, module_.Make<MemberTypeAnnotation>(AttrSpan(node), annotation,
-                                                   node->attr()));
+          node, module_.Make<MemberTypeAnnotation>(
+                    AttrSpan(node), annotation, node->attr(),
+                    /*use_wrapped_type_if_proc_state=*/true,
+                    /*is_colon_ref=*/true));
     }
 
     // `T::CONSTANT` or `T::static_fn` where `T` is a parametric. We call the
@@ -398,7 +424,9 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
           module_.Make<MemberTypeAnnotation>(
               AttrSpan(node),
               absl::down_cast<TypeVariableTypeAnnotation*>(cloned_annotation),
-              node->attr()));
+              node->attr(),
+              /*use_wrapped_type_if_proc_state=*/true,
+              /*is_colon_ref=*/true));
     }
 
     // Any imported_module::entity case not covered above.
@@ -1164,11 +1192,21 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
   absl::Status HandleAttr(const Attr* node) override {
     VLOG(5) << "HandleAttr " << node->ToString();
 
-    // Establish a context for the unification of the struct type.
-    XLS_ASSIGN_OR_RETURN(const NameRef* struct_type_variable,
-                         DefineTypeVariable(node->lhs(), "struct_type"));
-    XLS_RETURN_IF_ERROR(
-        table_.SetTypeVariable(node->lhs(), struct_type_variable));
+    // Establish a context for the unification of the struct type. If the
+    // enclosing `HandleInvocation` already assigned a type variable for
+    // `node->lhs()` (for a method call receiver), reuse it instead of
+    // overwriting it with a fresh unrelated variable.
+    const NameRef* struct_type_variable = nullptr;
+    if (std::optional<const NameRef*> existing =
+            table_.GetTypeVariable(node->lhs());
+        existing.has_value()) {
+      struct_type_variable = *existing;
+    } else {
+      XLS_ASSIGN_OR_RETURN(struct_type_variable,
+                           DefineTypeVariable(node->lhs(), "struct_type"));
+      XLS_RETURN_IF_ERROR(
+          table_.SetTypeVariable(node->lhs(), struct_type_variable));
+    }
 
     // The type of the node itself is basically
     // decltype(struct_type_variable.member).
@@ -1774,12 +1812,12 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     if (attr != nullptr) {
       // An invocation like foo.bar(args), which is targeting an instance
       // function of a struct, needs the actual object type added to the
-      // signature in place of the formal `Self`.
+      // signature in place of the formal `Self`. `attr->lhs()` is traversed
+      // once below when `node->callee()->Accept(this)` visits `attr`.
       XLS_ASSIGN_OR_RETURN(const NameRef* obj_type_variable,
                            DefineTypeVariable(attr->lhs(), "target_obj"));
       XLS_RETURN_IF_ERROR(
           table_.SetTypeVariable(attr->lhs(), obj_type_variable));
-      XLS_RETURN_IF_ERROR(attr->lhs()->Accept(this));
       arg_types.push_back(
           module_.Make<TypeVariableTypeAnnotation>(obj_type_variable));
       self_arg_offset = 1;
@@ -1949,7 +1987,7 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
           DefineAndSetTypeVariable(node->args()[i], absl::StrCat("arg", i)));
     }
 
-    if (node->macro() == "assert_fmt!") {
+    if (node->macro() == "assert_fmt!" || IsEmitMacro(*node)) {
       XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
           node, CreateUnitTupleAnnotation(module_, node->span())));
     } else {
@@ -1962,6 +2000,28 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
   absl::Status HandleZeroOrOneMacro(const AstNode* node, ExprOrType type) {
     if (std::holds_alternative<Expr*>(type)) {
       Expr* expr = std::get<Expr*>(type);
+      // The parser passes a `use`-bound type argument as a `NameRef`.
+      if (expr->kind() == AstNodeKind::kNameRef) {
+        const auto* name_ref = absl::down_cast<const NameRef*>(expr);
+        if (std::holds_alternative<const NameDef*>(name_ref->name_def())) {
+          AstNode* definer =
+              std::get<const NameDef*>(name_ref->name_def())->definer();
+          std::optional<const AstNode*> target =
+              import_data_.ResolveUseImportedTarget(definer);
+          if (target.has_value() &&
+              IsOneOf<const TypeAlias, const EnumDef, const SumDef,
+                      const StructDef>(*target)) {
+            TypeAnnotation* annotation = module_.Make<TypeRefTypeAnnotation>(
+                name_ref->span(),
+                module_.Make<TypeRef>(
+                    name_ref->span(),
+                    TypeDefinition(absl::down_cast<UseTreeEntry*>(definer))),
+                std::vector<ExprOrType>(), std::nullopt);
+            XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(node, annotation));
+            return annotation->Accept(this);
+          }
+        }
+      }
       if (expr->kind() == AstNodeKind::kColonRef) {
         XLS_ASSIGN_OR_RETURN(const NameRef* expr_variable,
                              DefineTypeVariable(expr, "colon_ref_type_param"));

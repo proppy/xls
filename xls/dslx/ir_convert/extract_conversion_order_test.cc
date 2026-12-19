@@ -238,12 +238,6 @@ fn main() -> u32 { f(u2:0) }
 }
 
 TEST(ExtractConversionOrderTest, UseTreeEntryCallInParametric) {
-  // TODO: https://github.com/google/xls/issues/2876 - TIv2 does not yet support
-  // "use" syntax.
-  if (kDefaultTypeInferenceVersion == TypeInferenceVersion::kVersion2) {
-    return;
-  }
-
   constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
 use std::is_pow2;
 fn f<N: u32>(x: bits[N]) -> bool { is_pow2(x) }
@@ -332,6 +326,25 @@ fn entry() -> u32 { MY_VALUE }
   ASSERT_EQ(1, order.size());
   EXPECT_EQ(order[0].f()->identifier(), "entry");
   EXPECT_TRUE(order[0].IsTop());
+}
+
+TEST(ExtractConversionOrderTest,
+     GetOrderForEntryWithCallOnlyInWidthSliceStart) {
+  constexpr std::string_view kProgram = R"(
+fn offset(x: u16) -> u16 { x & 7 }
+fn extract(x: u16) -> u4 { x[offset(x)+:u4] }
+)";
+  auto import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      TypecheckedModule tm,
+      ParseAndTypecheck(kProgram, "test.x", "test", &import_data));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * entry,
+                           tm.module->GetMemberOrError<Function>("extract"));
+  XLS_ASSERT_OK_AND_ASSIGN(std::vector<ConversionRecord> order,
+                           GetOrderForEntry(entry, tm.type_info));
+  ASSERT_EQ(order.size(), 2);
+  EXPECT_EQ(order[0].f()->identifier(), "offset");
+  EXPECT_EQ(order[1].f(), entry);
 }
 
 TEST(ExtractConversionOrderTest, GetOrderForEntryFunctionSingleFunction) {

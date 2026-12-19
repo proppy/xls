@@ -111,17 +111,17 @@ the language, they cannot be used as identifiers in your DSLX code.
 All identifiers, e.g., for function names, parameters, and values, follow the
 typical naming rules of other languages. The identifiers can start with a
 character or an underscore, and can then contain more characters, underscores,
-or numbers. They must not be DSLX [keywords](#dslx-keywords). Valid examples
-are:
+or numbers. They must not be DSLX [keywords](#dslx-keywords). The double
+underscore sequence (`__`) is reserved for the toolchain. Examples:
 
 ```
 a                 // valid
 CamelCase         // valid
 like_under_scores // valid
-__also_ok         // valid
 _Ok123_321        // valid
 _                 // valid
 
+user__name        // reserved for the toolchain
 2ab               // not valid
 &ade              // not valid
 ```
@@ -240,6 +240,12 @@ fn self_append<A: u32, B: u32 = {double(A)}>(x: bits[A]) -> bits[B] { x ++ x }
 
 fn main() -> bits[10] { self_append(u5:1) }
 ```
+
+Parametric bindings cannot be shadowed by another lexical binding in their scope,
+including nested blocks. For example, `const A = A % u32:4;` inside a function
+parameterized by `A` is rejected; use a distinct name such as `A_MOD` instead.
+Ordinary local bindings can still be shadowed, and unrelated functions can use
+the same parametric names.
 
 In `self_append(bits[5]:1)`, we see that `A = 5` based off of formal argument
 instantiation. Using that value, we can evaluate `B = double(A=5)`. This derived
@@ -771,6 +777,36 @@ fn foo<N: u32>() -> u32 { Foo<N>::N_PLUS_1 }
 #[test]
 fn test_foo32() { assert_eq(foo<u32:32>(), u32:33); }
 ```
+
+#### Converting Structs to and from Bits
+
+Use `#[derive(ToBits)]` to pack a struct into bits and `#[derive(FromBits)]` to
+unpack it. You can derive either trait independently or both together. The bit
+width is `bit_count<Self>()`. The first field occupies the most significant
+bits. Tuple members and array elements follow the same rule, with element zero
+first.
+
+```dslx
+#[derive(ToBits, FromBits)]
+struct Header { valid: bool, length: u7 }
+
+#[test]
+fn test_header() {
+    let header = Header { valid: true, length: 5 };
+    assert_eq(header.to_bits(), u8:0x85);
+    assert_eq(Header::from_bits(u8:0x85), header);
+}
+```
+
+For a nested struct, the generated code calls its `to_bits()` method or
+`from_bits(x)` associated function. These can be derived or handwritten.
+
+Every input to `from_bits` must decode to a valid value. Deriving `FromBits`
+therefore requires every enum in the struct, including those in nested structs,
+arrays, and tuples, to cover every bit pattern of its underlying type. For
+example, an enum with underlying type `u2` must define all four values, even if
+the caller only plans to pass three of them. `ToBits` alone has no such
+restriction.
 
 #### Default Values
 

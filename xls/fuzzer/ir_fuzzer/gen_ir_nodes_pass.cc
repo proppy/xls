@@ -274,9 +274,8 @@ void GenIrNodesPass::HandleAdd(const FuzzAddProto& add) {
 }
 
 void GenIrNodesPass::HandleConcat(const FuzzConcatProto& concat) {
-  // Requires at least one operand.
   std::vector<BValue> operands =
-      GetBitsOperands(concat.operand_idxs(), /*min_operand_count=*/1);
+      GetBitsOperands(concat.operand_idxs(), /*min_operand_count=*/0);
   // Only use operands such that their summed bit width is less than or equal
   // to the maximum allowed bit width.
   int64_t bit_width_sum = 0;
@@ -288,9 +287,9 @@ void GenIrNodesPass::HandleConcat(const FuzzConcatProto& concat) {
     }
     operand_count += 1;
   }
-  // Drop the remaining operands.
+  // Drop the remaining operands. Note that 0 operands produces a valid
+  // empty concat (`bits[0]`).
   operands.resize(operand_count);
-  CHECK(!operands.empty());
   state().context_list().AppendElement(state().fb()->Concat(operands));
 }
 
@@ -374,27 +373,25 @@ void GenIrNodesPass::HandleLiteral(const FuzzLiteralProto& literal) {
 
 void GenIrNodesPass::HandleSelect(const FuzzSelectProto& select) {
   BValue selector = GetBitsOperand(select.selector_idx());
-  int64_t max_case_count = select.case_idxs_size();
-  bool use_default_value = false;
-  if (select.case_idxs_size() < selector.BitCountOrDie() ||
-      select.case_idxs_size() < 1ULL << selector.BitCountOrDie()) {
-    // If the number of cases is less than 2 ** selector_width, we must use a
-    // default value otherwise there are not enough cases to cover all possible
-    // selector values.
-    use_default_value = true;
-  } else if (select.case_idxs_size() > 1ULL << selector.BitCountOrDie()) {
-    // If the number of cases is greater than 2 ** selector_width, we must
-    // reduce the amount of cases to 2 ** selector_width.
-    max_case_count = 1ULL << selector.BitCountOrDie();
+  int64_t selector_width = selector.BitCountOrDie();
+  // Number of cases that exhaustively cover all selector values (2^width), or
+  // std::nullopt when 2^width exceeds int64_t (in which case case_idxs can
+  // never cover all selector values).
+  std::optional<int64_t> max_case_count;
+  if (selector_width < 63) {
+    max_case_count = int64_t{1} << selector_width;
   }
-  // If the number of cases is equal to 2 ** selector_width, we cannot use a
-  // default value because it is useless.
-  // We need at least one case.
+  // We need at least one case; truncate if there are more than 2^width.
   auto cases_and_default_type = select.cases_and_default_type();
   // Get operands of any type and coerce them to the specified type.
-  std::vector<BValue> cases =
-      GetCoercedOperands(select.case_idxs(), cases_and_default_type,
-                         /*min_operand_count=*/1, max_case_count);
+  std::vector<BValue> cases = GetCoercedOperands(
+      select.case_idxs(), cases_and_default_type,
+      /*min_operand_count=*/1,
+      /*max_operand_count=*/max_case_count.value_or(select.case_idxs_size()));
+  // Compute after padding/truncating cases so a bits[0] selector with 1 padded
+  // case does not emit a useless default value rejected by the verifier.
+  bool use_default_value = !max_case_count.has_value() ||
+                           static_cast<int64_t>(cases.size()) < *max_case_count;
   if (use_default_value) {
     BValue default_value =
         GetCoercedOperand(select.default_value_idx(), cases_and_default_type);
@@ -435,15 +432,14 @@ void GenIrNodesPass::HandleOneHot(const FuzzOneHotProto& one_hot) {
 void GenIrNodesPass::HandleOneHotSelect(
     const FuzzOneHotSelectProto& one_hot_select) {
   BValue selector = GetBitsOperand(one_hot_select.selector_idx());
-  // Use a default value for the selector if there are no cases or if there are
-  // less cases than the selector bit width.
-  if (one_hot_select.case_idxs_size() == 0) {
-    if (selector.BitCountOrDie() != 1) {
-      selector = state().fb()->Literal(UBits(0, 1));
-    }
-  } else if (selector.BitCountOrDie() > one_hot_select.case_idxs_size()) {
-    selector = state().fb()->Literal(UBits(0, one_hot_select.case_idxs_size()));
-  }
+  // Narrow the selector to the number of cases. With no cases or a bits[0]
+  // selector (one_hot_sel requires at least one case), use a 1-bit selector and
+  // a single case.
+  int64_t case_count = one_hot_select.case_idxs_size();
+  int64_t selector_width = (case_count == 0 || selector.BitCountOrDie() == 0)
+                               ? 1
+                               : std::min(selector.BitCountOrDie(), case_count);
+  selector = helpers_.ChangeBitWidth(state().fb(), selector, selector_width);
   // Use of GetCoercedOperands's min_operand_count and max_operand_count
   // arguments to ensure that the number of cases is equal to the selector
   // bit width.
@@ -458,14 +454,10 @@ void GenIrNodesPass::HandleOneHotSelect(
 void GenIrNodesPass::HandlePrioritySelect(
     const FuzzPrioritySelectProto& priority_select) {
   BValue selector = GetBitsOperand(priority_select.selector_idx());
-  if (priority_select.case_idxs_size() == 0) {
-    if (selector.BitCountOrDie() != 1) {
-      selector = state().fb()->Literal(UBits(0, 1));
-    }
-  } else if (selector.BitCountOrDie() > priority_select.case_idxs_size()) {
-    selector =
-        state().fb()->Literal(UBits(0, priority_select.case_idxs_size()));
-  }
+  int64_t case_count = priority_select.case_idxs_size();
+  int64_t selector_width =
+      case_count == 0 ? 1 : std::min(selector.BitCountOrDie(), case_count);
+  selector = helpers_.ChangeBitWidth(state().fb(), selector, selector_width);
   std::vector<BValue> cases = GetCoercedOperands(
       priority_select.case_idxs(), priority_select.cases_and_default_type(),
       selector.BitCountOrDie(), selector.BitCountOrDie());
@@ -531,7 +523,7 @@ void GenIrNodesPass::HandleMatchTrue(const FuzzMatchTrueProto& match_true) {
         GetBitsFittedOperand(case_proto.clause_idx(),
                              match_true.operands_coercion_method(),
                              /*bit_width=*/1),
-        GetBitsFittedOperand(case_proto.clause_idx(),
+        GetBitsFittedOperand(case_proto.value_idx(),
                              match_true.operands_coercion_method(),
                              /*bit_width=*/1)});
   }
@@ -658,6 +650,12 @@ void GenIrNodesPass::HandleSignExtend(const FuzzSignExtendProto& sign_extend) {
   // invalid extension.
   int64_t bit_width =
       helpers_.BoundedWidth(sign_extend.bit_width(), operand.BitCountOrDie());
+  if (operand.BitCountOrDie() == 0) {
+    // sign_ext requires a nonempty input (bits[0] has no sign bit).
+    state().context_list().AppendElement(
+        state().fb()->ZeroExtend(operand, bit_width));
+    return;
+  }
   state().context_list().AppendElement(
       state().fb()->SignExtend(operand, bit_width));
 }
@@ -673,6 +671,11 @@ void GenIrNodesPass::HandleZeroExtend(const FuzzZeroExtendProto& zero_extend) {
 
 void GenIrNodesPass::HandleBitSlice(const FuzzBitSliceProto& bit_slice) {
   BValue operand = GetBitsOperand(bit_slice.operand_idx());
+  if (operand.BitCountOrDie() == 0) {
+    state().context_list().AppendElement(
+        state().fb()->BitSlice(operand, /*start=*/0, /*width=*/0));
+    return;
+  }
   // The start value must be within the operand bit width and allow at least 1
   // bit to be sliced.
   int64_t start = helpers_.Bounded(bit_slice.start(), /*left_bound=*/0,
@@ -757,7 +760,7 @@ void GenIrNodesPass::HandleGate(const FuzzGateProto& gate) {
   BValue condition = GetBitsFittedOperand(gate.condition_idx(),
                                           gate.condition_coercion_method(),
                                           /*bit_width=*/1);
-  BValue data = GetBitsOperand(gate.data_idx());
+  BValue data = GetOperand(gate.data_idx());
   state().context_list().AppendElement(state().fb()->Gate(condition, data));
 }
 

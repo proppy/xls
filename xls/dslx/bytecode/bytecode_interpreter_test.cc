@@ -14,6 +14,7 @@
 #include "xls/dslx/bytecode/bytecode_interpreter.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <ios>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -524,6 +526,61 @@ fn main() -> u32 {
           absl::StatusCode::kInternal,
           HasSubstr("Assertion failure via assert_fmt! @ test.x:3:14-3:41: "
                     "fail: 42")));
+}
+
+TEST_F(BytecodeInterpreterTest, EmitFmtAndCellsRecordEmittedStrings) {
+  constexpr std::string_view kProgram = R"(
+fn main(a: u4, b: u4) {
+  emit_fmt!("0x{:x} | ", a);
+  emit_cells!(b, a + b);
+}
+)";
+  DslxInterpreterEvents events;
+  XLS_ASSERT_OK_AND_ASSIGN(
+      InterpValue value,
+      Interpret(kProgram, "main",
+                {InterpValue::MakeUBits(4, 10), InterpValue::MakeUBits(4, 3)},
+                BytecodeInterpreterOptions(), /*import_data=*/nullptr,
+                &events));
+  EXPECT_EQ(value, InterpValue::MakeUnit());
+  EXPECT_TRUE(events.GetTraceMessageStrings().empty());
+  EXPECT_THAT(events.GetEmittedStrings(),
+              ::testing::ElementsAre("0xa | ", "3|13"));
+}
+
+TEST_F(BytecodeInterpreterTest, EmitCellsWithStringLiterals) {
+  constexpr std::string_view kProgram = R"(
+fn main(a: u4, b: u4) {
+  emit_cells!(a, b, "zero");
+  emit_cells!("zero");
+  emit_cells!("left", "right");
+  emit_cells!("tag", a, "{literal}");
+}
+)";
+  DslxInterpreterEvents events;
+  XLS_ASSERT_OK_AND_ASSIGN(
+      InterpValue value,
+      Interpret(kProgram, "main",
+                {InterpValue::MakeUBits(4, 10), InterpValue::MakeUBits(4, 3)},
+                BytecodeInterpreterOptions(), /*import_data=*/nullptr,
+                &events));
+  EXPECT_EQ(value, InterpValue::MakeUnit());
+  EXPECT_THAT(events.GetEmittedStrings(),
+              ::testing::ElementsAre("10|3|zero", "zero", "left|right",
+                                     "tag|10|{literal}"));
+
+  DslxInterpreterEvents hex_events;
+  XLS_ASSERT_OK_AND_ASSIGN(
+      InterpValue hex_value,
+      Interpret(kProgram, "main",
+                {InterpValue::MakeUBits(4, 10), InterpValue::MakeUBits(4, 3)},
+                BytecodeInterpreterOptions().format_preference(
+                    FormatPreference::kHex),
+                /*import_data=*/nullptr, &hex_events));
+  EXPECT_EQ(hex_value, InterpValue::MakeUnit());
+  EXPECT_THAT(hex_events.GetEmittedStrings(),
+              ::testing::ElementsAre("0xa|0x3|zero", "zero", "left|right",
+                                     "tag|0xa|{literal}"));
 }
 
 // TODO(meheff): 2024/06/25 Enable auto-formatting of assert_eq messages in
@@ -3147,6 +3204,69 @@ fn main() -> u32[4294967295] {
   XLS_ASSERT_OK_AND_ASSIGN(InterpValue elem, value.Index(123456789));
   XLS_ASSERT_OK_AND_ASSIGN(uint64_t val, elem.GetBitValueUnsigned());
   EXPECT_EQ(val, 123456789);
+}
+
+TEST_F(BytecodeInterpreterTest, ChannelConfigNew) {
+  constexpr std::string_view kProgram = R"(
+#![feature(io_objects)]
+
+fn make_config(depth: u32) -> ChannelConfig {
+  ChannelConfig::new(depth)
+}
+
+fn main() -> bool {
+  let c0 = make_config(u32:0);
+  let expected_c0 = ChannelConfig {
+    fifo_depth: u32:0,
+    bypass: true,
+    register_push_outputs: false,
+    register_pop_outputs: false,
+    strictness: ChannelStrictness::PROVEN_MUTUALLY_EXCLUSIVE,
+    flow_control: FlowControl::READY_VALID,
+  };
+  let c4 = make_config(u32:4);
+  let expected_c4 = ChannelConfig {
+    fifo_depth: u32:4,
+    register_push_outputs: true,
+    ..expected_c0
+  };
+  let updated = ChannelConfig { bypass: false, ..ChannelConfig::new(u32:4) };
+  let expected_updated = ChannelConfig { bypass: false, ..expected_c4 };
+  c0 == expected_c0 && c4 == expected_c4 && updated == expected_updated
+}
+)";
+  XLS_ASSERT_OK_AND_ASSIGN(InterpValue value, Interpret(kProgram, "main"));
+  EXPECT_EQ(value, InterpValue::MakeBool(true));
+}
+
+TEST_F(BytecodeInterpreterTest, UseOfConstantAndFunctionInLambda) {
+  constexpr std::string_view kImported = R"(
+pub const MY_CONSTANT: u32 = u32:42;
+pub fn add_one(x: u32) -> u32 { x + u32:1 }
+)";
+  constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
+use imported::{MY_CONSTANT, add_one};
+
+fn f(a: u32[2]) -> u32[2] {
+  map(a, |x| add_one(x) + MY_CONSTANT)
+}
+)";
+  absl::flat_hash_map<std::filesystem::path, std::string> files = {
+      {std::filesystem::path("/imported.x"), std::string(kImported)},
+      {std::filesystem::path("/test.x"), std::string(kProgram)},
+  };
+  auto vfs = std::make_unique<FakeFilesystem>(
+      files, /*cwd=*/std::filesystem::path("/"));
+  ImportData import_data = CreateImportDataForTest(std::move(vfs));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      InterpValue arg, InterpValue::MakeArray(
+                           {InterpValue::MakeU32(1), InterpValue::MakeU32(2)}));
+  XLS_ASSERT_OK_AND_ASSIGN(InterpValue expected,
+                           InterpValue::MakeArray({InterpValue::MakeU32(44),
+                                                   InterpValue::MakeU32(45)}));
+  EXPECT_THAT(Interpret(kProgram, "f", {arg}, BytecodeInterpreterOptions(),
+                        &import_data),
+              IsOkAndHolds(expected));
 }
 
 }  // namespace

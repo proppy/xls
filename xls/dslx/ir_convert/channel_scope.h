@@ -32,7 +32,6 @@
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/ir_convert/conversion_info.h"
 #include "xls/dslx/ir_convert/convert_options.h"
-#include "xls/dslx/type_system/channel_manager.h"
 #include "xls/dslx/type_system/parametric_env.h"
 #include "xls/dslx/type_system/type_info.h"
 #include "xls/ir/channel.h"
@@ -42,6 +41,12 @@
 #include "xls/ir/type.h"
 
 namespace xls::dslx {
+
+// Separates a channel array's name from an element's indices, as in `_x__0`.
+inline constexpr std::string_view kNameAndDimsSeparator = "__";
+// Separates the indices of an element of a multidimensional channel array, as
+// in `_x__1_0`.
+inline constexpr std::string_view kBetweenDimsSeparator = "_";
 
 // Represents an array of channels that has been flattened by a `ChannelScope`
 // so that each element has a synthetic, flattened name. The data in a
@@ -147,12 +152,25 @@ class ChannelScope {
   // given `decl`, and returns it.
   absl::StatusOr<ChannelOrArray> DefineChannelOrArray(const ChannelDecl* decl);
 
-  // Creates the channel for a `bind`. The channel name comes from the bind,
-  // while the payload type is resolved in the endpoint's own proc since the two
-  // ends may belong to different procs.
+  // Reserves `name` for a `set_name` call so unnamed channels never claim it,
+  // and returns an error if `name` is already reserved in this scope.
+  absl::Status ReserveSetName(std::string_view name, const Invocation* origin,
+                              const ProcDef* proc_def);
+
+  // Returns a unique base name for channels named after `short_name`. With
+  // proc-scoped channels this is e.g. `_x`, or `_x__1` if `x` is taken. When
+  // `is_reserved_name` is true, `short_name` must have been reserved via
+  // `ReserveSetName`.
+  absl::StatusOr<std::string> CreateUniqueBaseChannelName(
+      std::string_view short_name, bool is_reserved_name = false);
+
+  // Creates the channel named `channel_name` for a `bind`. The name is used as
+  // is, so it should be made with `CreateUniqueBaseChannelName`. The payload
+  // type is resolved in `member`'s own proc since the two ends may belong to
+  // different procs.
   absl::StatusOr<Channel*> DefineImplicitChannel(
-      const ImplicitChannelDecl& decl, const StructMemberNode* member,
-      const TypeInfo* type_info);
+      std::string_view channel_name, const StructMemberNode* member,
+      const TypeInfo* type_info, const ChannelOptions& options = {});
 
   // Creates new IR channels and a `ChannelArray` for a bound `Source` or
   // `Sink` array `member` of the proc in the current function context.
@@ -167,13 +185,17 @@ class ChannelScope {
 
   // Creates the channel object, or array of channel objects, indicated by the
   // given parameter or proc member at the overall DSLX->IR conversion
-  // boundary. Channels at the boundary have only a send or receive side.
+  // boundary. Channels at the boundary have only a send or receive side. The
+  // channel name comes from `name` if given (in which case it must have been
+  // reserved via `ReserveSetName`), or else `param_or_member`. An array
+  // element whose index suffix (e.g. `1_0`) is in `element_channel_names` gets
+  // that exact channel name, but is still found by its index.
   absl::StatusOr<ChannelOrArray> DefineBoundaryChannelOrArray(
       std::variant<const Param*, const StructMemberNode*> param_or_member,
-      TypeInfo* type_info,
-      std::optional<ChannelConfig> channel_config = std::nullopt,
-      std::optional<ChannelStrictness> strictness = std::nullopt,
-      std::optional<FlowControl> flow_control = std::nullopt);
+      TypeInfo* type_info, const ChannelOptions& channel_options = {},
+      std::optional<std::string_view> name = std::nullopt,
+      const absl::flat_hash_map<std::string, std::string>&
+          element_channel_names = {});
 
   // Associates `name_def` as an alias of the channel or array defined by the
   // given `decl` that was previously passed to `DefineChannelOrArray`. This
@@ -219,19 +241,18 @@ class ChannelScope {
   // base class.
   virtual absl::StatusOr<ChannelRef> CreateChannel(
       std::string_view name, ChannelOps ops, xls::Type* type,
-      std::optional<ChannelConfig> channel_config,
-      bool interface_channel = false,
-      std::optional<ChannelStrictness> strictness = std::nullopt,
-      std::optional<FlowControl> flow_control = std::nullopt);
+      const ChannelOptions& options = {}, bool interface_channel = false);
 
  private:
+  // An array element whose index suffix is in `element_channel_names` gets that
+  // exact channel name; the others are named after the array and the suffix.
   absl::StatusOr<ChannelOrArray> DefineChannelOrArrayInternal(
       std::string_view short_name, ChannelOps ops, xls::Type* type,
-      std::optional<ChannelConfig> channel_config,
+      const ChannelOptions& options,
       const std::optional<std::vector<Expr*>>& dims,
-      bool interface_channel = false,
-      std::optional<ChannelStrictness> strictness = std::nullopt,
-      std::optional<FlowControl> flow_control = std::nullopt);
+      bool interface_channel = false, bool is_reserved_name = false,
+      const absl::flat_hash_map<std::string, std::string>&
+          element_channel_names = {});
 
   absl::Status DefineProtoChannelOrArray(
       ChannelOrArray array, dslx::ChannelTypeAnnotation* type_annot,
@@ -295,6 +316,8 @@ class ChannelScope {
   absl::flat_hash_map<std::pair<ProcId, const NameDef*>, ChannelOrArray>
       name_def_to_channel_or_array_;
   absl::flat_hash_map<std::string, ChannelArray*> subarrays_;
+  absl::flat_hash_map<std::string, std::pair<const Invocation*, const ProcDef*>>
+      reserved_set_names_;
 };
 
 }  // namespace xls::dslx

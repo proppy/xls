@@ -380,6 +380,15 @@ inline std::string AbslUnparseFlag(
   return ChannelStrictnessToString(channel_strictness);
 }
 
+// Configuration options for a newly created IR channel.
+struct ChannelOptions {
+  std::optional<ChannelConfig> channel_config;
+  std::optional<ChannelStrictness> strictness;
+  std::optional<FlowControl> flow_control;
+
+  bool operator==(const ChannelOptions&) const = default;
+};
+
 // A channel with FIFO semantics. Send operations add an data entry to the
 // channel; receives remove an element from the channel with FIFO ordering.
 class StreamingChannel final : public Channel {
@@ -467,7 +476,7 @@ class ChannelInterface {
         kind_(kind),
         strictness_(std::nullopt),
         flow_control_(FlowControl::kNone),
-        flop_kind_(FlopKind::kNone) {}
+        flop_kind_(std::nullopt) {}
   virtual ~ChannelInterface() = default;
 
   // Like most IR constructs, ChannelInterfaces are passed around by pointer
@@ -491,8 +500,8 @@ class ChannelInterface {
   void SetFlowControl(FlowControl value) { flow_control_ = value; }
   FlowControl flow_control() const { return flow_control_; }
 
-  void SetFlopKind(FlopKind value) { flop_kind_ = value; }
-  FlopKind flop_kind() const { return flop_kind_; }
+  void SetFlopKind(std::optional<FlopKind> value) { flop_kind_ = value; }
+  std::optional<FlopKind> flop_kind() const { return flop_kind_; }
 
   virtual ChannelDirection direction() const = 0;
 
@@ -516,7 +525,7 @@ class ChannelInterface {
   ChannelKind kind_;
   std::optional<ChannelStrictness> strictness_;
   FlowControl flow_control_;
-  FlopKind flop_kind_;
+  std::optional<FlopKind> flop_kind_;
 };
 
 class SendChannelInterface : public ChannelInterface {

@@ -49,6 +49,15 @@ bool IsBuiltin(const Function* node) {
   return node->owner()->name() == kBuiltinStubsModuleName;
 }
 
+bool IsChannelConfigNew(const Function* node) {
+  if (node == nullptr || !IsBuiltin(node) || node->identifier() != "new") {
+    return false;
+  }
+  std::optional<const StructDefBase*> target = node->GetTargetStruct();
+  return target.has_value() &&
+         (*target)->identifier() == kBuiltinChannelConfigStructName;
+}
+
 bool IsBuiltinIoObjectDef(const StructDefBase* def) {
   if (def == nullptr || def->kind() != AstNodeKind::kStructDef ||
       def->owner() == nullptr ||
@@ -57,6 +66,14 @@ bool IsBuiltinIoObjectDef(const StructDefBase* def) {
   }
   const std::string_view name = def->identifier();
   return name == kBuiltinSourceStructName || name == kBuiltinSinkStructName;
+}
+
+bool IsChannelSetupMethod(const Function* f) {
+  if (!IsBuiltin(f) || !f->IsMethod()) {
+    return false;
+  }
+  const std::string_view name = f->identifier();
+  return name == "bind" || name == "forward" || name == "set_name";
 }
 
 std::optional<ChannelDirection> GetBuiltinIoObjectDirection(

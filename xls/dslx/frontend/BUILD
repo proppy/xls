@@ -202,6 +202,7 @@ cc_library(
         "//xls/ir:code_template",
         "//xls/ir:foreign_function",
         "//xls/ir:foreign_function_data_cc_proto",
+        "//xls/ir:format_preference",
         "//xls/ir:format_strings",
         "//xls/ir:name_uniquer",
         "@abseil-cpp//absl/algorithm:container",
@@ -247,6 +248,8 @@ cc_test(
         "//xls/dslx:error_test_utils",
         "//xls/dslx:virtualizable_file_system",
         "//xls/ir:channel",
+        "//xls/ir:format_preference",
+        "//xls/ir:format_strings",
         "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/log",
@@ -307,6 +310,32 @@ cc_test(
         "//xls/dslx:parse_and_typecheck",
         "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/log",
+        "@googletest//:gtest",
+    ],
+)
+
+cc_library(
+    name = "tabulate_utils",
+    srcs = ["tabulate_utils.cc"],
+    hdrs = ["tabulate_utils.h"],
+    deps = [
+        ":ast",
+        "//xls/common:attribute_data",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "tabulate_utils_test",
+    srcs = ["tabulate_utils_test.cc"],
+    deps = [
+        ":ast",
+        ":module",
+        ":pos",
+        ":tabulate_utils",
+        "//xls/common:xls_gunit_main",
+        "//xls/common/status:matchers",
+        "//xls/dslx:parse_and_typecheck",
         "@googletest//:gtest",
     ],
 )
@@ -455,8 +484,8 @@ cc_library(
         ":ast",
         "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/base:no_destructor",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/container:flat_hash_set",
     ],
 )
 
@@ -856,6 +885,7 @@ cc_library(
         ":lambda_rewriter",
         ":module",
         ":pos",
+        ":tabulate_utils",
         ":token_utils",
         "//xls/codegen/vast:verilog_keywords",
         "//xls/common:attribute_data",

@@ -86,7 +86,190 @@ std::vector<Node*> RemoveRedundantNodes(
   return unique_values_vector;
 }
 
+using NodeOrLiteralKey = std::variant<const Node*, Value>;
+
+NodeOrLiteralKey MakeNodeOrLiteralKey(const Node* node) {
+  if (node->Is<Literal>()) {
+    return node->As<Literal>()->value();
+  }
+  return node;
+}
+
+bool ValueLess(const Value& a, const Value& b) {
+  if (a.kind() != b.kind()) {
+    return a.kind() < b.kind();
+  }
+  switch (a.kind()) {
+    case ValueKind::kInvalid:
+    case ValueKind::kToken:
+      return false;
+    case ValueKind::kBits:
+      if (a.bits().bit_count() != b.bits().bit_count()) {
+        return a.bits().bit_count() < b.bits().bit_count();
+      }
+      return bits_ops::ULessThan(a.bits(), b.bits());
+    case ValueKind::kTuple:
+    case ValueKind::kArray:
+      return std::lexicographical_compare(
+          a.elements().begin(), a.elements().end(), b.elements().begin(),
+          b.elements().end(), ValueLess);
+  }
+  return false;
+}
+
+bool NodeOrLiteralKeyLess(const NodeOrLiteralKey& a,
+                          const NodeOrLiteralKey& b) {
+  if (a.index() != b.index()) {
+    return a.index() < b.index();
+  }
+  if (std::holds_alternative<const Node*>(a)) {
+    return std::get<const Node*>(a)->id() < std::get<const Node*>(b)->id();
+  }
+  return ValueLess(std::get<Value>(a), std::get<Value>(b));
+}
+
+struct CanonicalPredicate {
+  // `std::nullopt` for a leaf `NodeOrLiteralKey`; otherwise the positive
+  // canonical op (a commutative op, `kULt`, or `kSLt`) with canonicalized
+  // operand keys.
+  std::optional<Op> op;
+  std::vector<NodeOrLiteralKey> operands;
+
+  bool operator==(const CanonicalPredicate& other) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const CanonicalPredicate& p) {
+    return H::combine(std::move(h), p.op, p.operands);
+  }
+};
+
+struct PolarizedPredicate {
+  CanonicalPredicate base;
+  bool negated = false;
+};
+
+PolarizedPredicate CanonicalizePredicate(const Node* pred) {
+  if (!IsSingleBitType(pred)) {
+    return PolarizedPredicate{
+        .base = CanonicalPredicate{.op = std::nullopt,
+                                   .operands = {MakeNodeOrLiteralKey(pred)}},
+        .negated = false,
+    };
+  }
+  bool negated = false;
+  while (pred->op() == Op::kNot) {
+    pred = pred->operand(0);
+    negated = !negated;
+  }
+
+  auto make_ordered_compare = [&](Op canonical_op, bool swap_operands,
+                                  bool op_negated) {
+    NodeOrLiteralKey lhs = MakeNodeOrLiteralKey(pred->operand(0));
+    NodeOrLiteralKey rhs = MakeNodeOrLiteralKey(pred->operand(1));
+    if (swap_operands) {
+      std::swap(lhs, rhs);
+    }
+    return PolarizedPredicate{
+        .base = CanonicalPredicate{
+            .op = canonical_op, .operands = {std::move(lhs), std::move(rhs)}},
+        .negated = negated != op_negated,
+    };
+  };
+
+  Op canonical_op = pred->op();
+  switch (canonical_op) {
+    case Op::kNe:
+      canonical_op = Op::kEq;
+      negated = !negated;
+      break;
+    case Op::kNand:
+      canonical_op = Op::kAnd;
+      negated = !negated;
+      break;
+    case Op::kNor:
+      canonical_op = Op::kOr;
+      negated = !negated;
+      break;
+    case Op::kULt:
+      return make_ordered_compare(Op::kULt, /*swap_operands=*/false,
+                                  /*op_negated=*/false);
+    case Op::kUGe:
+      return make_ordered_compare(Op::kULt, /*swap_operands=*/false,
+                                  /*op_negated=*/true);
+    case Op::kUGt:
+      return make_ordered_compare(Op::kULt, /*swap_operands=*/true,
+                                  /*op_negated=*/false);
+    case Op::kULe:
+      return make_ordered_compare(Op::kULt, /*swap_operands=*/true,
+                                  /*op_negated=*/true);
+    case Op::kSLt:
+      return make_ordered_compare(Op::kSLt, /*swap_operands=*/false,
+                                  /*op_negated=*/false);
+    case Op::kSGe:
+      return make_ordered_compare(Op::kSLt, /*swap_operands=*/false,
+                                  /*op_negated=*/true);
+    case Op::kSGt:
+      return make_ordered_compare(Op::kSLt, /*swap_operands=*/true,
+                                  /*op_negated=*/false);
+    case Op::kSLe:
+      return make_ordered_compare(Op::kSLt, /*swap_operands=*/true,
+                                  /*op_negated=*/true);
+    default:
+      break;
+  }
+
+  if (OpIsCommutative(canonical_op)) {
+    std::vector<NodeOrLiteralKey> operands;
+    operands.reserve(pred->operand_count());
+    for (const Node* operand : pred->operands()) {
+      operands.push_back(MakeNodeOrLiteralKey(operand));
+    }
+    absl::c_sort(operands, NodeOrLiteralKeyLess);
+    return PolarizedPredicate{
+        .base = CanonicalPredicate{.op = canonical_op,
+                                   .operands = std::move(operands)},
+        .negated = negated,
+    };
+  }
+
+  return PolarizedPredicate{
+      .base = CanonicalPredicate{.op = std::nullopt,
+                                 .operands = {MakeNodeOrLiteralKey(pred)}},
+      .negated = negated,
+  };
+}
+
 }  // namespace
+
+bool AreSameNodeOrLiteral(const Node* x, const Node* y) {
+  if (x == y) {
+    return true;
+  }
+  if (x->Is<Literal>() && y->Is<Literal>()) {
+    return x->As<Literal>()->value() == y->As<Literal>()->value();
+  }
+  return false;
+}
+
+bool AreComplementaryPredicates(const Node* a, const Node* b) {
+  PolarizedPredicate ca = CanonicalizePredicate(a);
+  PolarizedPredicate cb = CanonicalizePredicate(b);
+  return ca.negated != cb.negated && ca.base == cb.base;
+}
+
+bool HasComplementaryPredicates(absl::Span<Node* const> predicates) {
+  absl::flat_hash_map<CanonicalPredicate, bool> seen;
+  seen.reserve(predicates.size());
+  for (const Node* pred : predicates) {
+    PolarizedPredicate canonical = CanonicalizePredicate(pred);
+    auto [it, inserted] =
+        seen.try_emplace(std::move(canonical.base), canonical.negated);
+    if (!inserted && it->second != canonical.negated) {
+      return true;
+    }
+  }
+  return false;
+}
 
 SourceInfo MergeLocs(absl::Span<Node* const> operands) {
   SourceInfo loc;
@@ -355,6 +538,106 @@ absl::StatusOr<Node*> GatherBits(Node* node, LeafTypeTreeView<Bits> mask) {
   }
   absl::c_reverse(gathered_bits);
   return node->function_base()->MakeNode<Concat>(node->loc(), gathered_bits);
+}
+
+absl::StatusOr<Node*> OverlayBits(const Bits& mask, Node* on,
+                                  std::optional<Node*> overlay_bit) {
+  XLS_RET_CHECK(on != nullptr);
+  XLS_RET_CHECK(on->GetType()->IsBits())
+      << "OverlayBits requires a bits-typed node, got " << on->GetType();
+  XLS_RET_CHECK_EQ(on->BitCountOrDie(), mask.bit_count())
+      << "Mask width does not match node width.";
+  if (overlay_bit.has_value()) {
+    XLS_RET_CHECK(*overlay_bit != nullptr);
+    XLS_RET_CHECK((*overlay_bit)->GetType()->IsBits() &&
+                  (*overlay_bit)->BitCountOrDie() == 1)
+        << "Expected 1-bit overlay_bit, got " << *overlay_bit;
+    XLS_RET_CHECK_EQ((*overlay_bit)->function_base(), on->function_base())
+        << "overlay_bit must belong to the same FunctionBase as `on`.";
+  }
+  if (mask.IsZero()) {
+    return on;
+  }
+  FunctionBase* fb = on->function_base();
+  if (mask.IsAllOnes()) {
+    if (!overlay_bit.has_value()) {
+      return fb->MakeNode<Literal>(on->loc(),
+                                   Value(Bits::AllOnes(mask.bit_count())));
+    }
+    if (mask.bit_count() == 1) {
+      return *overlay_bit;
+    }
+    return fb->MakeNode<Concat>(
+        on->loc(), std::vector<Node*>(mask.bit_count(), *overlay_bit));
+  }
+
+  std::vector<Node*> slices;
+  int64_t pos = 0;
+  while (pos < mask.bit_count()) {
+    bool is_overlaid = mask.Get(pos);
+    int64_t width = 1;
+    while (pos + width < mask.bit_count() &&
+           mask.Get(pos + width) == is_overlaid) {
+      ++width;
+    }
+    if (!is_overlaid) {
+      XLS_ASSIGN_OR_RETURN(
+          Node * slice,
+          fb->MakeNode<BitSlice>(on->loc(), on, /*start=*/pos, width));
+      slices.push_back(slice);
+    } else if (!overlay_bit.has_value()) {
+      XLS_ASSIGN_OR_RETURN(
+          Node * ones,
+          fb->MakeNode<Literal>(on->loc(), Value(Bits::AllOnes(width))));
+      slices.push_back(ones);
+    } else {
+      slices.insert(slices.end(), width, *overlay_bit);
+    }
+    pos += width;
+  }
+  if (slices.size() == 1) {
+    return slices[0];
+  }
+  absl::c_reverse(slices);
+  return fb->MakeNode<Concat>(on->loc(), slices);
+}
+
+absl::StatusOr<Node*> OverlayBits(LeafTypeTreeView<Bits> mask, Node* on,
+                                  std::optional<Node*> overlay_bit) {
+  XLS_RET_CHECK(on != nullptr);
+  XLS_RET_CHECK_EQ(mask.type(), on->GetType())
+      << "Mask type does not match node type.";
+  if (overlay_bit.has_value()) {
+    XLS_RET_CHECK(*overlay_bit != nullptr);
+    XLS_RET_CHECK((*overlay_bit)->GetType()->IsBits() &&
+                  (*overlay_bit)->BitCountOrDie() == 1)
+        << "Expected 1-bit overlay_bit, got " << *overlay_bit;
+    XLS_RET_CHECK_EQ((*overlay_bit)->function_base(), on->function_base())
+        << "overlay_bit must belong to the same FunctionBase as `on`.";
+  }
+  if (absl::c_all_of(mask.elements(),
+                     [](const Bits& b) { return b.IsZero(); })) {
+    return on;
+  }
+  if (on->GetType()->IsBits()) {
+    return OverlayBits(mask.Get({}), on, overlay_bit);
+  }
+  XLS_ASSIGN_OR_RETURN(LeafTypeTree<Node*> tree_nodes, ToTreeOfNodes(on));
+  XLS_ASSIGN_OR_RETURN(
+      LeafTypeTree<Node*> overlaid,
+      (leaf_type_tree::ZipIndex<Node*, Node*, Bits>(
+          tree_nodes.AsView(), mask,
+          [&](Type*, Node* leaf, const Bits& leaf_mask,
+              absl::Span<int64_t const>) -> absl::StatusOr<Node*> {
+            if (leaf_mask.IsZero()) {
+              return leaf;
+            }
+            return OverlayBits(leaf_mask, leaf, overlay_bit);
+          })));
+  return FromTreeOfNodes(
+      on->function_base(), overlaid.AsView(),
+      on->HasAssignedName() ? absl::StrCat(on->GetNameView(), "_overlaid") : "",
+      on->loc());
 }
 
 absl::StatusOr<Node*> AndReduceTrailing(

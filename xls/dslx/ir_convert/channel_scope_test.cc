@@ -31,17 +31,21 @@
 #include "xls/dslx/channel_direction.h"
 #include "xls/dslx/create_import_data.h"
 #include "xls/dslx/frontend/ast.h"
+#include "xls/dslx/frontend/builtin_stubs_utils.h"
+#include "xls/dslx/frontend/module.h"
 #include "xls/dslx/frontend/pos.h"
 #include "xls/dslx/frontend/proc_id.h"
 #include "xls/dslx/frontend/proc_test_utils.h"
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/ir_convert/conversion_info.h"
 #include "xls/dslx/ir_convert/convert_options.h"
+#include "xls/dslx/ir_convert/proc_scoped_channel_scope.h"
 #include "xls/dslx/type_system/parametric_env.h"
 #include "xls/dslx/type_system/type.h"
 #include "xls/dslx/type_system/type_info.h"
 #include "xls/ir/channel.h"
 #include "xls/ir/channel_ops.h"
+#include "xls/ir/function_builder.h"
 #include "xls/ir/package.h"
 
 namespace xls::dslx {
@@ -282,6 +286,55 @@ TEST_P(ChannelScopeTest, DefineBoundaryOutputChannelArray) {
   }
 }
 
+// An element with an entry in `element_channel_names` gets that exact name and
+// is still found by its index.
+TEST_P(ChannelScopeTest, DefineBoundaryChannelArrayWithElementChannelNames) {
+  std::vector<Expr*> dims = {MakeU32("2")};
+  Param* param = MakeU32Param("the_channel", ChannelDirection::kIn, dims);
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ChannelOrArray result,
+      scope_->DefineBoundaryChannelOrArray(
+          param, type_info_, /*channel_options=*/{}, /*name=*/std::nullopt,
+          /*element_channel_names=*/{{"1", "named_element"}}));
+  ASSERT_TRUE(std::holds_alternative<ChannelArray*>(result));
+  if (GetParam()) {
+    EXPECT_THAT(conv_.interface.channels(),
+                ElementsAre(EqualsProto(R"pb(
+                              name: "_the_channel__0"
+                              type { type_enum: BITS bit_count: 32 }
+                              direction: IN
+                            )pb"),
+                            EqualsProto(R"pb(
+                              name: "named_element"
+                              type { type_enum: BITS bit_count: 32 }
+                              direction: IN
+                            )pb")));
+  } else {
+    EXPECT_THAT(conv_.interface.channels(),
+                ElementsAre(EqualsProto(R"pb(
+                              name: "the_package__the_channel__0"
+                              type { type_enum: BITS bit_count: 32 }
+                              direction: IN
+                            )pb"),
+                            EqualsProto(R"pb(
+                              name: "named_element"
+                              type { type_enum: BITS bit_count: 32 }
+                              direction: IN
+                            )pb")));
+  }
+
+  NameDef* array_def = module_->Make<NameDef>(Span::Fake(), "arr", nullptr);
+  XLS_ASSERT_OK(
+      scope_->AssociateWithExistingChannelOrArray(ProcId{}, array_def, result));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ChannelRef channel_ref,
+      scope_->GetChannelForArrayIndex(
+          ProcId{},
+          CreateIndexOp(module_->Make<NameRef>(Span::Fake(), "arr", array_def),
+                        {"1"})));
+  EXPECT_EQ(ChannelRefName(channel_ref), "named_element");
+}
+
 TEST_P(ChannelScopeTest, AssociateWithExistingChannelDecl) {
   ChannelDecl* decl = MakeU32ChannelDecl("the_channel");
   XLS_ASSERT_OK_AND_ASSIGN(ChannelOrArray result,
@@ -478,6 +531,100 @@ TEST_P(ChannelScopeTest, HandleSubarrayIndex) {
     EXPECT_EQ(std::get<Channel*>(channel_ref)->name(),
               "the_package__the_channel__4_1");
   }
+}
+
+// A subarray of a bound `Sink<u32>[2][2]` whose channels are named apart from
+// their positions, as by `set_name`, still finds its elements by index.
+TEST_P(ChannelScopeTest, HandleSubarrayIndexWithNamedElements) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Module> stubs,
+                           LoadBuiltinStubs(import_data_->file_table()));
+  XLS_ASSERT_OK_AND_ASSIGN(StructDef * sink, stubs->GetMemberOrError<StructDef>(
+                                                 kBuiltinSinkStructName));
+  TypeAnnotation* type = module_->Make<TypeRefTypeAnnotation>(
+      Span::Fake(), module_->Make<TypeRef>(Span::Fake(), sink),
+      std::vector<ExprOrType>{GetU32TypeAnnotation()});
+  for (int i = 0; i < 2; ++i) {
+    type = module_->Make<ArrayTypeAnnotation>(Span::Fake(), type, MakeU32("2"));
+  }
+  NameDef* member_def = module_->Make<NameDef>(Span::Fake(), "x", nullptr);
+  auto* member = module_->Make<StructMemberNode>(Span::Fake(), member_def,
+                                                 Span::Fake(), type);
+  // The elements in scope order: `x[0][0]`, `x[1][0]`, `x[0][1]`, `x[1][1]`.
+  std::vector<ChannelRef> elements;
+  for (std::string_view name : {"a", "b", "c", "d"}) {
+    XLS_ASSERT_OK_AND_ASSIGN(
+        Channel * channel,
+        conv_.package->CreateStreamingChannel(name, ChannelOps::kSendReceive,
+                                              conv_.package->GetBitsType(32)));
+    elements.push_back(channel);
+  }
+  XLS_ASSERT_OK_AND_ASSIGN(ChannelArray * array,
+                           scope_->DefineChannelArray(member, elements));
+  NameDef* array_def = module_->Make<NameDef>(Span::Fake(), "arr", nullptr);
+  XLS_ASSERT_OK(
+      scope_->AssociateWithExistingChannelOrArray(ProcId{}, array_def, array));
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ChannelOrArray subarray,
+      scope_->GetChannelOrArrayForArrayIndex(
+          ProcId{},
+          CreateIndexOp(module_->Make<NameRef>(Span::Fake(), "arr", array_def),
+                        {"1"})));
+  ASSERT_TRUE(std::holds_alternative<ChannelArray*>(subarray));
+  NameDef* subarray_def = module_->Make<NameDef>(Span::Fake(), "ch", nullptr);
+  XLS_ASSERT_OK(scope_->AssociateWithExistingChannelOrArray(
+      ProcId{}, subarray_def, subarray));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ChannelRef channel_ref,
+      scope_->GetChannelForArrayIndex(
+          ProcId{}, CreateIndexOp(module_->Make<NameRef>(Span::Fake(), "ch",
+                                                         subarray_def),
+                                  {"0"})));
+  EXPECT_EQ(std::get<Channel*>(channel_ref)->name(), "b");
+}
+
+TEST_P(ChannelScopeTest,
+       DefineImplicitChannelPreservesConfigStrictnessAndFlowControl) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Module> stubs,
+                           LoadBuiltinStubs(import_data_->file_table()));
+  XLS_ASSERT_OK_AND_ASSIGN(StructDef * sink, stubs->GetMemberOrError<StructDef>(
+                                                 kBuiltinSinkStructName));
+  TypeAnnotation* type = module_->Make<TypeRefTypeAnnotation>(
+      Span::Fake(), module_->Make<TypeRef>(Span::Fake(), sink),
+      std::vector<ExprOrType>{GetU32TypeAnnotation()});
+  NameDef* member_def = module_->Make<NameDef>(Span::Fake(), "ch", nullptr);
+  auto* member = module_->Make<StructMemberNode>(Span::Fake(), member_def,
+                                                 Span::Fake(), type);
+
+  ChannelConfig config(FifoConfig(/*depth=*/4, /*bypass=*/false,
+                                  /*register_push_outputs=*/true,
+                                  /*register_pop_outputs=*/true));
+  ChannelOptions channel_options{
+      .channel_config = config,
+      .strictness = ChannelStrictness::kTotalOrder,
+      .flow_control = FlowControl::kValidData,
+  };
+  Channel* channel = nullptr;
+  std::optional<ProcBuilder> pb;
+  if (GetParam()) {
+    pb.emplace(NewStyleProc(), "my_proc", conv_.package.get());
+    ProcScopedChannelScope proc_scope(&conv_, import_data_.get(), options_,
+                                      &*pb);
+    proc_scope.EnterFunctionContext(type_info_, bindings_);
+    XLS_ASSERT_OK_AND_ASSIGN(
+        channel, proc_scope.DefineImplicitChannel("_ch", member, type_info_,
+                                                  channel_options));
+    XLS_ASSERT_OK(pb->Build());
+  } else {
+    XLS_ASSERT_OK_AND_ASSIGN(
+        channel, scope_->DefineImplicitChannel("_ch", member, type_info_,
+                                               channel_options));
+  }
+  auto* streaming = dynamic_cast<StreamingChannel*>(channel);
+  ASSERT_NE(streaming, nullptr);
+  EXPECT_EQ(streaming->channel_config(), config);
+  EXPECT_EQ(streaming->strictness(), ChannelStrictness::kTotalOrder);
+  EXPECT_EQ(streaming->flow_control(), FlowControl::kValidData);
 }
 
 TEST_P(ChannelScopeTest, HandleChannelIndexWithOutOfRangeIndices) {

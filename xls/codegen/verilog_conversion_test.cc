@@ -89,8 +89,11 @@ namespace xls {
 namespace verilog {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 constexpr char kTestName[] = "verilog_conversion_test";
 constexpr char kTestdataPath[] = "xls/codegen/testdata";
@@ -550,6 +553,70 @@ TEST_P(VerilogConversionTest, BlockWithAssertNoLabel) {
                          "{message}, {rst}")));
 }
 
+TEST(VerilogConversionAssertTest, BlockWithAssertAsyncResetActiveHigh) {
+  Package package("BlockWithAssertAsyncResetActiveHigh");
+  BlockBuilder b("BlockWithAssertAsyncResetActiveHigh", &package);
+  BValue rst = b.ResetPort(
+      "my_rst", ResetBehavior{.asynchronous = true, .active_low = false});
+  BValue a = b.InputPort("a", package.GetBitsType(32));
+  BValue a_d = b.InsertRegister("a_d", a, rst, Value(UBits(123, 32)));
+  b.Assert(b.AfterAll({}), b.ULt(a_d, b.Literal(UBits(42, 32))),
+           "a is not greater than 42");
+  XLS_ASSERT_OK(b.block()->AddClockPort("my_clk"));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+  CodegenOptions options;
+  options.use_system_verilog(true).clock_name("my_clk").reset(
+      "my_rst", /*asynchronous=*/true, /*active_low=*/false,
+      /*reset_data_path=*/false);
+  EXPECT_THAT(
+      GenerateVerilog(block, options),
+      IsOkAndHolds(HasSubstr(
+          R"(assert property (@(posedge my_clk) disable iff (my_rst !== 1'h0 || $sampled($isunknown(ult_7))) ult_7) else $fatal(0, "a is not greater than 42");)")));
+}
+
+TEST(VerilogConversionAssertTest, BlockWithAssertAsyncResetActiveLow) {
+  Package package("BlockWithAssertAsyncResetActiveLow");
+  BlockBuilder b("BlockWithAssertAsyncResetActiveLow", &package);
+  BValue rst = b.ResetPort(
+      "my_rst", ResetBehavior{.asynchronous = true, .active_low = true});
+  BValue a = b.InputPort("a", package.GetBitsType(32));
+  BValue a_d = b.InsertRegister("a_d", a, rst, Value(UBits(123, 32)));
+  b.Assert(b.AfterAll({}), b.ULt(a_d, b.Literal(UBits(42, 32))),
+           "a is not greater than 42");
+  XLS_ASSERT_OK(b.block()->AddClockPort("my_clk"));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+  CodegenOptions options;
+  options.use_system_verilog(true).clock_name("my_clk").reset(
+      "my_rst", /*asynchronous=*/true, /*active_low=*/true,
+      /*reset_data_path=*/false);
+  EXPECT_THAT(
+      GenerateVerilog(block, options),
+      IsOkAndHolds(HasSubstr(
+          R"(assert property (@(posedge my_clk) disable iff (my_rst !== 1'h1 || $sampled($isunknown(ult_7))) ult_7) else $fatal(0, "a is not greater than 42");)")));
+}
+
+TEST(VerilogConversionAssertTest, BlockWithAssertAsyncResetOmittedInVerilog) {
+  Package package("BlockWithAssertAsyncResetOmittedInVerilog");
+  BlockBuilder b("BlockWithAssertAsyncResetOmittedInVerilog", &package);
+  BValue rst = b.ResetPort(
+      "my_rst", ResetBehavior{.asynchronous = true, .active_low = false});
+  BValue a = b.InputPort("a", package.GetBitsType(32));
+  BValue a_d = b.InsertRegister("a_d", a, rst, Value(UBits(123, 32)));
+  b.Assert(b.AfterAll({}), b.ULt(a_d, b.Literal(UBits(42, 32))),
+           "a is not greater than 42");
+  XLS_ASSERT_OK(b.block()->AddClockPort("my_clk"));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+  CodegenOptions options;
+  options.use_system_verilog(false).clock_name("my_clk").reset(
+      "my_rst", /*asynchronous=*/true, /*active_low=*/false,
+      /*reset_data_path=*/false);
+  EXPECT_THAT(GenerateVerilog(block, options),
+              IsOkAndHolds(Not(HasSubstr("assert"))));
+}
+
 TEST_P(VerilogConversionTest, BlockWithAssertWithLabel) {
   Package package(TestBaseName());
   BlockBuilder b(TestBaseName(), &package);
@@ -618,6 +685,316 @@ TEST_P(VerilogConversionTest, BlockWithAssertWithInvalidSVLabel) {
       StatusIs(
           absl::StatusCode::kInvalidArgument,
           HasSubstr("Assert label must be a valid SystemVerilog identifier.")));
+}
+
+TEST_P(VerilogConversionTest, BlockWithAssertNumericUnderscoreLabels) {
+  if (!UseSystemVerilog()) {
+    return;
+  }
+
+  // Both clocked (`assert property`) and combinational (`assert final`) asserts
+  // preserve underscore/numeric labels verbatim without mangling to `name__1`.
+  for (bool clocked : {false, true}) {
+    SCOPED_TRACE(clocked);
+    Package package(TestBaseName());
+    BlockBuilder b(TestBaseName(), &package);
+    BValue a = b.InputPort("a", package.GetBitsType(32));
+    BValue cond = b.ULt(a, b.Literal(UBits(42, 32)));
+    for (std::string_view label : {"_", "__1", "__0", "__01", "___1"}) {
+      b.Assert(b.AfterAll({}), cond, "fail", std::string(label));
+    }
+    CodegenOptions options = codegen_options();
+    if (clocked) {
+      XLS_ASSERT_OK(b.block()->AddClockPort("my_clk"));
+      options = codegen_options("my_clk");
+    }
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+    XLS_ASSERT_OK_AND_ASSIGN(std::string verilog,
+                             GenerateVerilog(block, options));
+    std::string_view kind = clocked ? "assert property" : "assert final";
+    for (std::string_view label : {"_", "__1", "__0", "__01", "___1"}) {
+      EXPECT_THAT(verilog, HasSubstr(absl::StrCat("  ", label, ": ", kind)));
+    }
+    EXPECT_THAT(verilog, Not(HasSubstr("name__1")));
+  }
+
+  // Assert labeled "__1" alongside a node named "name__1".
+  {
+    Package package(TestBaseName());
+    BlockBuilder b(TestBaseName(), &package);
+    BValue a = b.InputPort("a", package.GetBitsType(32));
+    BValue sum =
+        b.Add(a, b.Literal(UBits(1, 32)), SourceInfo(), /*name=*/"name__1");
+    b.OutputPort("out", sum);
+    b.Assert(b.AfterAll({}), b.ULt(sum, b.Literal(UBits(42, 32))), "fail_1",
+             "__1");
+    XLS_ASSERT_OK(b.block()->AddClockPort("my_clk"));
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+    XLS_ASSERT_OK_AND_ASSIGN(std::string verilog,
+                             GenerateVerilog(block, codegen_options("my_clk")));
+    EXPECT_THAT(verilog, HasSubstr("wire [31:0] name__1;"));
+    EXPECT_THAT(verilog, HasSubstr("  __1: assert property"));
+    EXPECT_THAT(verilog, Not(HasSubstr("name__1: assert")));
+  }
+}
+
+TEST_P(VerilogConversionTest, BlockWithAssertInvalidAndKeywordLabels) {
+  if (!UseSystemVerilog()) {
+    return;
+  }
+
+  // Keyword and trailing-whitespace labels are rejected as invalid identifiers
+  // (not collisions), even when "foo__1" already exists.
+  for (std::string_view bad_label : {"assert", "module", "foo__1 "}) {
+    SCOPED_TRACE(bad_label);
+    Package package(TestBaseName());
+    BlockBuilder b(TestBaseName(), &package);
+    BValue a = b.InputPort("foo__1", package.GetBitsType(32));
+    b.Assert(b.AfterAll({}), b.ULt(a, b.Literal(UBits(42, 32))), "fail",
+             std::string(bad_label));
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+    EXPECT_THAT(
+        GenerateVerilog(block, codegen_options()),
+        StatusIs(
+            absl::StatusCode::kInvalidArgument,
+            AllOf(HasSubstr(
+                      "Assert label must be a valid SystemVerilog identifier."),
+                  Not(HasSubstr("collides")))));
+  }
+}
+
+TEST_P(VerilogConversionTest, BlockWithAssertLabelCollisions) {
+  if (!UseSystemVerilog()) {
+    return;
+  }
+
+  auto collision =
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("collides with another identifier"),
+                     Not(HasSubstr("valid SystemVerilog identifier"))));
+
+  // Duplicate assert labels ("dup" and "__1").
+  for (std::string_view dup_label : {"dup", "__1"}) {
+    SCOPED_TRACE(dup_label);
+    Package package(TestBaseName());
+    BlockBuilder b(TestBaseName(), &package);
+    BValue a = b.InputPort("a", package.GetBitsType(32));
+    BValue cond = b.ULt(a, b.Literal(UBits(42, 32)));
+    b.Assert(b.AfterAll({}), cond, "first", std::string(dup_label));
+    b.Assert(b.AfterAll({}), cond, "second", std::string(dup_label));
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+    EXPECT_THAT(GenerateVerilog(block, codegen_options()), collision);
+  }
+
+  // Assert label colliding with input port, clock port, or module name.
+  for (std::string_view label : {"a", "my_clk", "my_mod"}) {
+    SCOPED_TRACE(label);
+    Package package(TestBaseName());
+    BlockBuilder b("my_mod", &package);
+    BValue a = b.InputPort("a", package.GetBitsType(32));
+    b.Assert(b.AfterAll({}), b.ULt(a, b.Literal(UBits(42, 32))), "fail",
+             std::string(label));
+    XLS_ASSERT_OK(b.block()->AddClockPort("my_clk"));
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+    EXPECT_THAT(GenerateVerilog(block, codegen_options("my_clk")), collision);
+  }
+}
+
+// Emission orders exercised by tests which check that assert labels do not
+// depend on the order in which the block's nodes are emitted.
+std::vector<std::vector<int32_t>> RandomizeOrderSeeds() {
+  return {{}, {1}, {2}, {3}, {42}, {0, 1, 2}};
+}
+
+TEST_P(VerilogConversionTest, BlockWithAssertLabelMatchingItsConditionWire) {
+  if (!UseSystemVerilog()) {
+    return;
+  }
+  for (bool emit_as_pipeline : {false, true}) {
+    // Pipeline emission decorates combinational wire names with the stage.
+    std::string label = emit_as_pipeline ? "p0_read_ok_comb" : "read_ok";
+    Package package(TestBaseName());
+    BlockBuilder b(TestBaseName(), &package);
+    BValue a = b.InputPort("a", package.GetBitsType(32));
+    BValue read_ok =
+        b.ULt(a, b.Literal(UBits(42, 32)), SourceInfo(), /*name=*/"read_ok");
+    b.Assert(b.AfterAll({}), read_ok, "read failed", label);
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+    for (const std::vector<int32_t>& seed : RandomizeOrderSeeds()) {
+      SCOPED_TRACE(absl::StrCat("emit_as_pipeline: ", emit_as_pipeline,
+                                ", seed: {", absl::StrJoin(seed, ", "), "}"));
+      CodegenOptions options = codegen_options();
+      options.emit_as_pipeline(emit_as_pipeline).randomize_order_seed(seed);
+      XLS_ASSERT_OK_AND_ASSIGN(std::string verilog,
+                               GenerateVerilog(block, options));
+      EXPECT_THAT(verilog,
+                  HasSubstr(absl::StrCat("  ", label, ": assert final")));
+      EXPECT_THAT(verilog, HasSubstr(absl::StrCat("wire ", label, "__1;")));
+    }
+  }
+}
+
+TEST_P(VerilogConversionTest,
+       BlockWithAssertLabelsMatchingUnrelatedWireAndReg) {
+  if (!UseSystemVerilog()) {
+    return;
+  }
+  for (bool emit_as_pipeline : {false, true}) {
+    std::string wire_label = emit_as_pipeline ? "p0_bar_comb" : "bar";
+    Package package(TestBaseName());
+    Type* u32 = package.GetBitsType(32);
+    BlockBuilder b(TestBaseName(), &package);
+    BValue a = b.InputPort("a", u32);
+    BValue bar =
+        b.Add(a, b.Literal(UBits(1, 32)), SourceInfo(), /*name=*/"bar");
+    BValue foo = b.InsertRegister("foo", bar);
+    b.OutputPort("out", foo);
+    b.Assert(b.AfterAll({}), b.ULt(a, b.Literal(UBits(42, 32))), "a is big",
+             wire_label);
+    b.Assert(b.AfterAll({}), b.ULt(a, b.Literal(UBits(7, 32))), "a is small",
+             "foo");
+    XLS_ASSERT_OK(b.block()->AddClockPort("clk"));
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+    for (const std::vector<int32_t>& seed : RandomizeOrderSeeds()) {
+      SCOPED_TRACE(absl::StrCat("emit_as_pipeline: ", emit_as_pipeline,
+                                ", seed: {", absl::StrJoin(seed, ", "), "}"));
+      CodegenOptions options = codegen_options("clk");
+      options.emit_as_pipeline(emit_as_pipeline).randomize_order_seed(seed);
+      XLS_ASSERT_OK_AND_ASSIGN(std::string verilog,
+                               GenerateVerilog(block, options));
+      EXPECT_THAT(verilog, HasSubstr(absl::StrCat("  ", wire_label,
+                                                  ": assert property")));
+      EXPECT_THAT(verilog, HasSubstr("  foo: assert property"));
+      EXPECT_THAT(verilog,
+                  HasSubstr(absl::StrCat("wire [31:0] ", wire_label, "__1;")));
+      EXPECT_THAT(verilog, HasSubstr("reg [31:0] foo__1;"));
+    }
+  }
+}
+
+TEST_P(VerilogConversionTest, BlockWithAssertLabelMatchingOutputPort) {
+  Package package(TestBaseName());
+  BlockBuilder b(TestBaseName(), &package);
+  BValue a = b.InputPort("a", package.GetBitsType(32));
+  b.OutputPort("out", b.Add(a, b.Literal(UBits(1, 32))));
+  b.Assert(b.AfterAll({}), b.ULt(a, b.Literal(UBits(42, 32))), "fail", "out");
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+  if (UseSystemVerilog()) {
+    // The assert label, not the output port, is blamed for the collision.
+    EXPECT_THAT(
+        GenerateVerilog(block, codegen_options()),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 AllOf(HasSubstr("Unable to name assert label `out` on module"),
+                       HasSubstr("collides with another identifier"),
+                       Not(HasSubstr("output port")))));
+  } else {
+    // Without SystemVerilog the assertion is not emitted and has no identifier.
+    XLS_ASSERT_OK_AND_ASSIGN(std::string verilog,
+                             GenerateVerilog(block, codegen_options()));
+    EXPECT_THAT(verilog, HasSubstr("output wire [31:0] out"));
+  }
+}
+
+TEST_P(VerilogConversionTest, BlockWithAssertLabelMatchingTokenOutputPort) {
+  if (!UseSystemVerilog()) {
+    return;
+  }
+  Package package(TestBaseName());
+  BlockBuilder b(TestBaseName(), &package);
+  BValue tkn_in = b.InputPort("tkn_in", package.GetTokenType());
+  BValue cond = b.InputPort("cond", package.GetBitsType(1));
+  BValue assert_tkn = b.Assert(tkn_in, cond, "fail", "tkn_out");
+  b.OutputPort("tkn_out", assert_tkn);
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+  // Zero-width output ports are not emitted, so they do not reserve names.
+  XLS_ASSERT_OK_AND_ASSIGN(std::string verilog,
+                           GenerateVerilog(block, codegen_options()));
+  EXPECT_THAT(verilog, HasSubstr("  tkn_out: assert final"));
+  EXPECT_THAT(verilog, Not(HasSubstr("output wire tkn_out")));
+}
+
+TEST_P(VerilogConversionTest, BlockWithFixedNamesMatchingInputHelperWires) {
+  for (bool use_sv_type : {false, true}) {
+    if (use_sv_type && !UseSystemVerilog()) {
+      continue;
+    }
+    SCOPED_TRACE(absl::StrCat("use_sv_type: ", use_sv_type));
+    std::string_view suffix = use_sv_type ? "_flattened" : "_unflattened";
+    std::string out_name = absl::StrCat("a", suffix);
+    std::string assert_label = absl::StrCat("b", suffix);
+
+    Package package(TestBaseName());
+    Type* u8 = package.GetBitsType(8);
+    Type* input_type = use_sv_type ? u8 : package.GetArrayType(2, u8);
+    BlockBuilder b(TestBaseName(), &package);
+    BValue a = b.InputPort("a", input_type);
+    BValue b_in = b.InputPort("b", input_type);
+    BValue c_in = b.InputPort("c", input_type);
+    if (use_sv_type) {
+      a.node()->As<InputPort>()->set_system_verilog_type("my_struct_t");
+      b_in.node()->As<InputPort>()->set_system_verilog_type("my_struct_t");
+      c_in.node()->As<InputPort>()->set_system_verilog_type("my_struct_t");
+    }
+    // Later input port matching an earlier input's helper wire name.
+    BValue c_collision = b.InputPort(absl::StrCat("c", suffix), u8);
+    BValue a_val = use_sv_type ? a : b.ArrayIndex(a, {b.Literal(UBits(0, 1))});
+    BValue b_val =
+        use_sv_type ? b_in : b.ArrayIndex(b_in, {b.Literal(UBits(0, 1))});
+    b.OutputPort(out_name, b.Add(a_val, c_collision));
+    if (UseSystemVerilog()) {
+      b.Assert(b.AfterAll({}), b.ULt(b_val, b.Literal(UBits(42, 8))), "fail",
+               assert_label);
+    }
+    XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+    CodegenOptions options = codegen_options();
+    options.emit_sv_types(use_sv_type);
+    XLS_ASSERT_OK_AND_ASSIGN(std::string verilog,
+                             GenerateVerilog(block, options));
+    EXPECT_THAT(verilog,
+                HasSubstr(absl::StrCat("output wire [7:0] ", out_name)));
+    EXPECT_THAT(verilog, HasSubstr(absl::StrCat(out_name, "__1")));
+    EXPECT_THAT(verilog, HasSubstr(absl::StrCat("input wire [7:0] c", suffix)));
+    EXPECT_THAT(verilog, HasSubstr(absl::StrCat("c", suffix, "__1")));
+    if (UseSystemVerilog()) {
+      EXPECT_THAT(verilog, HasSubstr(absl::StrCat("  ", assert_label,
+                                                  ": assert final")));
+      EXPECT_THAT(verilog, HasSubstr(absl::StrCat(assert_label, "__1")));
+    }
+  }
+}
+
+TEST_P(VerilogConversionTest, OverriddenAssertLabelsAreNotReserved) {
+  if (!UseSystemVerilog()) {
+    return;
+  }
+  Package package(TestBaseName());
+  BlockBuilder b(TestBaseName(), &package);
+  BValue a = b.InputPort("a", package.GetBitsType(32));
+  b.OutputPort("out", b.Add(a, b.Literal(UBits(1, 32))));
+  BValue cond = b.ULt(a, b.Literal(UBits(42, 32)));
+  b.Assert(b.AfterAll({}), cond, "port label", "out");
+  b.Assert(b.AfterAll({}), cond, "non-identifier label", "not an identifier");
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+
+  // Labels of overridden asserts are only substituted into the format string,
+  // so they are not required to be unique identifiers.
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string verilog,
+      GenerateVerilog(
+          block, codegen_options().SetOpOverride(
+                     Op::kAssert, OpOverrideAssertion(
+                                      R"({label}: `MY_ASSERT({condition}))"))));
+  EXPECT_THAT(verilog, HasSubstr("out: `MY_ASSERT("));
+  EXPECT_THAT(verilog, HasSubstr("not an identifier: `MY_ASSERT("));
+  EXPECT_THAT(verilog, HasSubstr("output wire [31:0] out"));
 }
 
 TEST_P(VerilogConversionTest, AssertCombinationalOrMissingClock) {

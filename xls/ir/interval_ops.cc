@@ -222,7 +222,7 @@ bool CoversTernary(const Interval& interval, TernarySpan ternary) {
   TernarySpan t = ternary.subspan(0, ternary.size() - lcp.bit_count() - 1);
 
   auto could_be_le = [](TernarySpan t, const Bits& L) {
-    for (int64_t i = t.size() - 1; i >= 0; --i) {
+    for (int64_t i = static_cast<int64_t>(t.size()) - 1; i >= 0; --i) {
       if (L.Get(i)) {
         if (t[i] != TernaryValue::kKnownOne) {
           // If this bit is zero, it will make t < L.
@@ -236,7 +236,7 @@ bool CoversTernary(const Interval& interval, TernarySpan ternary) {
     return true;
   };
   auto could_be_ge = [](TernarySpan t, const Bits& U) {
-    for (int64_t i = t.size() - 1; i >= 0; --i) {
+    for (int64_t i = static_cast<int64_t>(t.size()) - 1; i >= 0; --i) {
       if (U.Get(i)) {
         if (t[i] == TernaryValue::kKnownZero) {
           // We know t < U.
@@ -424,7 +424,7 @@ struct ArgumentBehavior {
   constexpr ArgumentBehavior SignSensitive() const {
     return {
         .tonicity = tonicity,
-        .size_preserving = sign_sensitive,
+        .size_preserving = size_preserving,
         .sign_sensitive = true,
         .sign_sensitive_tonicity = sign_sensitive_tonicity,
     };
@@ -453,6 +453,11 @@ static constexpr ArgumentBehavior kAntitoneNonSizePreserving{
     .tonicity = Tonicity::Antitone,
     .size_preserving = false,
     .sign_sensitive = false};
+
+static_assert(kMonotoneSizePreserving.SignSensitive().size_preserving);
+static_assert(kMonotoneSizePreserving.SignSensitive().sign_sensitive);
+static_assert(!kMonotoneNonSizePreserving.SignSensitive().size_preserving);
+static_assert(kAntitoneSizePreserving.SignSensitive().size_preserving);
 
 TernaryValue OneBitRangeToTernary(const IntervalSet& is) {
   CHECK_EQ(is.BitCount(), 1);
@@ -991,6 +996,9 @@ IntervalSet UMul(const IntervalSet& a, const IntervalSet& b,
       output_bitwidth);
 }
 IntervalSet UDiv(const IntervalSet& a, const IntervalSet& b) {
+  if (a.IsEmpty() || b.IsEmpty()) {
+    return IntervalSet(a.BitCount());
+  }
   // Integer division is antitone on the second argument since
   // `\forall x,y \in \real: y > 1 \implies x / y <= x`. The one unsigned
   // integer value for which this implication does not hold is `0`. Our UDiv
@@ -1034,6 +1042,9 @@ IntervalSet UMod(const IntervalSet& a, const IntervalSet& b) {
 }
 IntervalSet SMul(const IntervalSet& a, const IntervalSet& b,
                  int64_t output_bitwidth) {
+  if (a.IsEmpty() || b.IsEmpty()) {
+    return IntervalSet(output_bitwidth);
+  }
   // Tonality depends on the sign of both sides so its easiest to simply
   // calculate the 4 segments and combine them.
   IntervalSet pos_a = a.PositiveIntervals(/*with_zero=*/false);
@@ -1057,6 +1068,9 @@ IntervalSet SMul(const IntervalSet& a, const IntervalSet& b,
 }
 
 IntervalSet SDiv(const IntervalSet& a, const IntervalSet& b) {
+  if (a.IsEmpty() || b.IsEmpty()) {
+    return IntervalSet(a.BitCount());
+  }
   // Tonality depends on the sign of both sides so its easiest to simply
   // calculate the 4 segments and combine them.
   IntervalSet pos_a = a.PositiveIntervals(/*with_zero=*/false);
@@ -1496,16 +1510,16 @@ std::vector<IntervalSet> PreFilterConcatOperands(
 
 IntervalSet Concat(absl::Span<IntervalSet const> sets) {
   int64_t result_bit_size = 0;
+  bool any_empty = false;
   for (const IntervalSet& set : sets) {
     if (set.IsEmpty()) {
-      return IntervalSet(0);
+      any_empty = true;
     }
     result_bit_size += set.BitCount();
   }
-  if (result_bit_size == 0) {
-    return IntervalSet(0);
+  if (any_empty) {
+    return IntervalSet(result_bit_size);
   }
-
   std::vector<IntervalSet> operands = PreFilterConcatOperands(sets);
 
   // Fill in all the precise operands directly into the workspaces, while
@@ -1572,7 +1586,7 @@ IntervalSet And(const IntervalSet& a, const IntervalSet& b) {
         eval.And(OneBitRangeToTernary(a), OneBitRangeToTernary(b)));
   }
   // Special case AND with all ones.
-  IntervalSet only_ones = IntervalSet::Precise(SBits(-1, a.BitCount()));
+  IntervalSet only_ones = IntervalSet::Precise(Bits::AllOnes(a.BitCount()));
   if (a == only_ones) {
     return b;
   }
@@ -1586,7 +1600,7 @@ IntervalSet And(const IntervalSet& a, const IntervalSet& b) {
   // are the only two values.
   IntervalSet ones_or_zero =
       IntervalSet::Of({Interval::Precise(UBits(0, a.BitCount())),
-                       Interval::Precise(SBits(-1, a.BitCount()))});
+                       Interval::Precise(Bits::AllOnes(a.BitCount()))});
   if (a == ones_or_zero) {
     return IntervalSet::Combine(b,
                                 IntervalSet::Precise(UBits(0, b.BitCount())));
@@ -1624,14 +1638,14 @@ IntervalSet Or(const IntervalSet& a, const IntervalSet& b) {
   // are the only two values.
   IntervalSet ones_or_zero =
       IntervalSet::Of({Interval::Precise(UBits(0, a.BitCount())),
-                       Interval::Precise(SBits(-1, a.BitCount()))});
+                       Interval::Precise(Bits::AllOnes(a.BitCount()))});
   if (a == ones_or_zero) {
-    return IntervalSet::Combine(b,
-                                IntervalSet::Precise(SBits(-1, a.BitCount())));
+    return IntervalSet::Combine(
+        b, IntervalSet::Precise(Bits::AllOnes(a.BitCount())));
   }
   if (b == ones_or_zero) {
-    return IntervalSet::Combine(a,
-                                IntervalSet::Precise(SBits(-1, b.BitCount())));
+    return IntervalSet::Combine(
+        a, IntervalSet::Precise(Bits::AllOnes(b.BitCount())));
   }
   TernaryVector res =
       eval.BitwiseOr(ExtractTernaryVector(a), ExtractTernaryVector(b));
@@ -1779,6 +1793,9 @@ IntervalSet SLt(const IntervalSet& a, const IntervalSet& b) {
   if (a.IsEmpty() || b.IsEmpty()) {
     // If the input is empty, so is the output.
     return IntervalSet(/*bit_count=*/1);
+  }
+  if (a.BitCount() == 0) {
+    return IntervalSet::Precise(UBits(0, 1));
   }
   CHECK(a.IsNormalized());
   CHECK(b.IsNormalized());

@@ -63,6 +63,7 @@
 #include "xls/dslx/type_system_v2/import_utils.h"
 #include "xls/dslx/value_format_descriptor.h"
 #include "xls/ir/bits.h"
+#include "xls/ir/channel.h"
 #include "xls/ir/format_preference.h"
 #include "xls/ir/format_strings.h"
 
@@ -115,6 +116,15 @@ absl::StatusOr<ValueFormatDescriptor> ExprToValueFormatDescriptor(
   XLS_RET_CHECK(maybe_type.has_value());
   XLS_RET_CHECK(maybe_type.value() != nullptr);
   return MakeValueFormatDescriptor(*maybe_type.value(), field_preference);
+}
+
+void AppendLiteralFormatStep(std::vector<FormatStep>& steps,
+                             std::string_view text) {
+  if (!steps.empty() && std::holds_alternative<std::string>(steps.back())) {
+    absl::StrAppend(&std::get<std::string>(steps.back()), text);
+  } else {
+    steps.push_back(std::string(text));
+  }
 }
 
 std::optional<ValueFormatDescriptor> GetFormatDescriptorFromNumber(
@@ -219,6 +229,11 @@ BytecodeEmitter::EmitInternal(
     emitter.namedef_to_slot_[name_def] = emitter.next_slotno_++;
   }
   XLS_RETURN_IF_ERROR(emitter.Init(f));
+  if (IsChannelConfigNew(&f)) {
+    return absl::UnimplementedError(
+        "Passing `ChannelConfig::new` directly as a function value is not "
+        "supported; wrap it in a lambda or helper function.");
+  }
   XLS_RETURN_IF_ERROR(f.body()->AcceptExpr(&emitter));
 
   LogEmittedFunction(f, type_info, emitter.bytecode_);
@@ -327,7 +342,8 @@ absl::Status BytecodeEmitter::HandleArray(const Array* node) {
 absl::Status BytecodeEmitter::HandleAttr(const Attr* node) {
   // Use the type inference result for ProcDef state elements.
   std::optional<InterpValue> const_value = type_info_->GetConstExprOption(node);
-  if (const_value.has_value() && (*const_value).IsStateElementReference()) {
+  if (const_value.has_value() && ((*const_value).IsStateElementReference() ||
+                                  (*const_value).IsFunction())) {
     Add(Bytecode::MakeLiteral(node->span(), *const_value));
     return absl::OkStatus();
   }
@@ -806,11 +822,60 @@ absl::Status BytecodeEmitter::HandleBuiltinBitCount(const Invocation* node) {
   return absl::OkStatus();
 }
 
-absl::Status BytecodeEmitter::HandleBuiltinBindOrForward(
+absl::Status BytecodeEmitter::HandleBuiltinChannelSetupMethod(
     const Invocation* node) {
-  VLOG(5) << "BytecodeEmitter::HandleInvocation - BindOrForward @ "
+  VLOG(5) << "BytecodeEmitter::HandleInvocation - ChannelSetupMethod @ "
           << node->span().ToString(file_table());
   Add(Bytecode::MakeLiteral(node->span(), InterpValue::MakeTuple({})));
+  return absl::OkStatus();
+}
+
+absl::Status BytecodeEmitter::HandleBuiltinChannelConfigNew(
+    const Invocation* node, const Function* callee) {
+  VLOG(5) << "BytecodeEmitter::HandleInvocation - ChannelConfig::new @ "
+          << node->span().ToString(file_table());
+  XLS_RET_CHECK_EQ(node->args().size(), 1);
+
+  const Module& builtin_stubs = *callee->owner();
+  XLS_ASSIGN_OR_RETURN(
+      const EnumDef* strictness_enum,
+      builtin_stubs.GetMemberOrError<EnumDef>("ChannelStrictness"));
+  XLS_ASSIGN_OR_RETURN(const EnumDef* flow_control_enum,
+                       builtin_stubs.GetMemberOrError<EnumDef>("FlowControl"));
+
+  const Span& span = node->span();
+  size_t depth_slot = next_slotno_++;
+  XLS_RETURN_IF_ERROR(node->args()[0]->AcceptExpr(this));
+  Add(Bytecode(span, Bytecode::Op::kStore, Bytecode::SlotIndex(depth_slot)));
+
+  // LINT.IfChange(channel_config_fields)
+  // Field order must match `struct ChannelConfig` in `builtin_stubs.x`.
+  // 0: fifo_depth = depth
+  Add(Bytecode(span, Bytecode::Op::kLoad, Bytecode::SlotIndex(depth_slot)));
+  // 1: bypass = true
+  Add(Bytecode::MakeLiteral(span, InterpValue::MakeBool(true)));
+  // 2: register_push_outputs = (depth != u32:0)
+  Add(Bytecode(span, Bytecode::Op::kLoad, Bytecode::SlotIndex(depth_slot)));
+  Add(Bytecode::MakeLiteral(span, InterpValue::MakeU32(0)));
+  Add(Bytecode(span, Bytecode::Op::kNe));
+  // 3: register_pop_outputs = false
+  Add(Bytecode::MakeLiteral(span, InterpValue::MakeBool(false)));
+  // 4: strictness = ChannelStrictness::PROVEN_MUTUALLY_EXCLUSIVE
+  Add(Bytecode::MakeLiteral(
+      span, InterpValue::MakeEnum(
+                UBits(static_cast<uint64_t>(kDefaultChannelStrictness), 3),
+                /*is_signed=*/false, strictness_enum)));
+  // 5: flow_control = FlowControl::READY_VALID
+  Add(Bytecode::MakeLiteral(
+      span, InterpValue::MakeEnum(
+                UBits(static_cast<uint64_t>(kDefaultChannelFlowControl), 2),
+                /*is_signed=*/false, flow_control_enum)));
+
+  Add(Bytecode(span, Bytecode::Op::kCreateTuple, Bytecode::NumElements(6)));
+  // LINT.ThenChange(
+  //   ../frontend/builtin_stubs.x:channel_config_fields,
+  //   ../ir_convert/function_converter.cc:channel_config_fields,
+  // )
   return absl::OkStatus();
 }
 
@@ -1002,7 +1067,8 @@ absl::Status BytecodeEmitter::HandleFor(const For* node) {
                                Bytecode::SlotIndex(index_slot)));
   bytecode_.push_back(
       Bytecode(node->span(), Bytecode::Op::kJumpRel,
-               Bytecode::JumpTarget(top_of_loop - bytecode_.size())));
+               Bytecode::JumpTarget(static_cast<int64_t>(top_of_loop) -
+                                    static_cast<int64_t>(bytecode_.size()))));
 
   // Finally, we're done with the loop!
   bytecode_.push_back(Bytecode(node->span(), Bytecode::Op::kJumpDest));
@@ -1076,6 +1142,43 @@ absl::Status BytecodeEmitter::HandleFormatMacro(const FormatMacro* node) {
     return absl::OkStatus();
   }
 
+  // For `emit_cells!`, inline literal `String` arguments directly into the
+  // format steps as text rather than lowering them to `u8[N]` arrays (which
+  // would otherwise format as numeric byte arrays).
+  if (node->macro() == "emit_cells!") {
+    XLS_RET_CHECK_EQ(OperandsExpectedByFormat(node->format()),
+                     node->args().size());
+    std::vector<FormatStep> steps;
+    std::vector<ValueFormatDescriptor> value_fmt_descs;
+    size_t arg_idx = 0;
+    for (const FormatStep& step : node->format()) {
+      if (std::holds_alternative<std::string>(step)) {
+        AppendLiteralFormatStep(steps, std::get<std::string>(step));
+        continue;
+      }
+      const Expr* arg = node->args().at(arg_idx++);
+      if (const auto* str = dynamic_cast<const String*>(arg)) {
+        AppendLiteralFormatStep(steps, str->text());
+        continue;
+      }
+      XLS_RETURN_IF_ERROR(arg->AcceptExpr(this));
+      FormatPreference preference = std::get<FormatPreference>(step);
+      if (options_.format_preference != FormatPreference::kDefault &&
+          preference == FormatPreference::kDefault) {
+        preference = options_.format_preference;
+      }
+      XLS_ASSIGN_OR_RETURN(
+          ValueFormatDescriptor value_fmt_desc,
+          ExprToValueFormatDescriptor(arg, type_info_, preference));
+      steps.push_back(preference);
+      value_fmt_descs.push_back(std::move(value_fmt_desc));
+    }
+    bytecode_.push_back(Bytecode(
+        node->span(), Bytecode::Op::kEmitFmt,
+        Bytecode::TraceData(std::move(steps), std::move(value_fmt_descs))));
+    return absl::OkStatus();
+  }
+
   for (const Expr* arg : node->args()) {
     XLS_RETURN_IF_ERROR(arg->AcceptExpr(this));
   }
@@ -1101,11 +1204,16 @@ absl::Status BytecodeEmitter::HandleFormatMacro(const FormatMacro* node) {
     value_fmt_descs.push_back(std::move(value_fmt_desc));
   }
 
-  CHECK(node->macro() == "trace_fmt!" || node->macro() == "vtrace_fmt!")
-      << "Expected trace_fmt! or vtrace_fmt! but got: " << node->macro();
   Bytecode::TraceData trace_data(
       std::vector<FormatStep>(node->format().begin(), node->format().end()),
       std::move(value_fmt_descs));
+  if (IsEmitMacro(*node)) {
+    bytecode_.push_back(
+        Bytecode(node->span(), Bytecode::Op::kEmitFmt, std::move(trace_data)));
+    return absl::OkStatus();
+  }
+  CHECK(node->macro() == "trace_fmt!" || node->macro() == "vtrace_fmt!")
+      << "Expected trace_fmt! or vtrace_fmt! but got: " << node->macro();
   bytecode_.push_back(
       Bytecode(node->span(), Bytecode::Op::kTraceFmt, std::move(trace_data)));
   return absl::OkStatus();
@@ -1259,10 +1367,14 @@ absl::Status BytecodeEmitter::HandleInvocation(const Invocation* node) {
   // are resolved by callee rather than by name.
   if (node->callee()->kind() == AstNodeKind::kAttr) {
     XLS_ASSIGN_OR_RETURN(const Function* callee, type_info_->GetCallee(node));
-    if (IsBuiltin(callee) && callee->IsMethod()) {
-      if (callee->identifier() == "bind" || callee->identifier() == "forward") {
-        return HandleBuiltinBindOrForward(node);
-      }
+    if (IsChannelSetupMethod(callee)) {
+      return HandleBuiltinChannelSetupMethod(node);
+    }
+  } else if (node->callee()->kind() == AstNodeKind::kColonRef ||
+             node->callee()->kind() == AstNodeKind::kFunctionRef) {
+    XLS_ASSIGN_OR_RETURN(const Function* callee, type_info_->GetCallee(node));
+    if (IsChannelConfigNew(callee)) {
+      return HandleBuiltinChannelConfigNew(node, callee);
     }
   }
 

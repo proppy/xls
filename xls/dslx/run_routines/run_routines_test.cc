@@ -146,6 +146,25 @@ class RunRoutinesTest : public testing::TestWithParam<RunnerType> {
 
 using ParseAndTestTest = RunRoutinesTest;
 
+TEST_P(RunRoutinesTest, GenericTupleAndArraySpecializations) {
+  constexpr std::string_view kProgram = R"(
+#![feature(generics)]
+
+fn n<T: type>() -> u32 { element_count<T>() }
+
+#[test]
+fn test_tuple_and_array_element_count() {
+  assert_eq(n<(u8, u8)[3]>(), u32:3);
+  assert_eq(n<(u8, u8[3])>(), u32:2);
+}
+)";
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      TestResultData result,
+      ParseAndTest(kProgram, "test", "test.x", ParseAndTestOptions{}));
+  EXPECT_THAT(result, IsTestResult(TestResult::kAllPassed, 1, 0, 0));
+}
+
 TEST_P(RunRoutinesTest, TestInvokedFunctionDoesJit) {
   constexpr const char* kProgram = R"(
 fn unit() -> () { () }
@@ -481,6 +500,47 @@ fn trivial(x: u5) -> bool { false }
       ParseAndTest(kProgram, kModuleName, std::string(temp_file.path()),
                    options));
   EXPECT_THAT(result, IsTestResult(TestResult::kSomeFailed, 1, 0, 1));
+}
+
+TEST_P(RunRoutinesTest, QuickcheckWithInterpreterComparatorDoesNotJit) {
+  constexpr const char* kProgram = R"(
+fn id(x: bool) -> bool { x }
+
+#[quickcheck(test_count=16)]
+fn trivial(x: u5) -> bool { id(true) }
+)";
+  constexpr const char* kModuleName = "test";
+  constexpr const char* kFilename = "test.x";
+  RunComparator interpreter_comparator(CompareMode::kInterpreter);
+  ParseAndTestOptions options;
+  options.quickcheck_runner = &interpreter_comparator;
+  options.seed = int64_t{2};
+  XLS_ASSERT_OK_AND_ASSIGN(
+      TestResultData result,
+      ParseAndTest(kProgram, kModuleName, kFilename, options));
+
+  EXPECT_THAT(result, IsTestResult(TestResult::kAllPassed, 1, 0, 0));
+  EXPECT_TRUE(interpreter_comparator.jit_cache_.empty());
+}
+
+TEST_P(RunRoutinesTest, FailingQuickCheckWithInterpreterComparator) {
+  constexpr const char* kProgram = R"(
+#[quickcheck(test_count=2)]
+fn trivial(x: u5) -> bool { false }
+)";
+  XLS_ASSERT_OK_AND_ASSIGN(auto temp_file,
+                           TempFile::CreateWithContent(kProgram, "_test.x"));
+  constexpr const char* kModuleName = "test";
+  RunComparator interpreter_comparator(CompareMode::kInterpreter);
+  ParseAndTestOptions options;
+  options.quickcheck_runner = &interpreter_comparator;
+  options.seed = int64_t{42};
+  XLS_ASSERT_OK_AND_ASSIGN(
+      TestResultData result,
+      ParseAndTest(kProgram, kModuleName, std::string(temp_file.path()),
+                   options));
+  EXPECT_THAT(result, IsTestResult(TestResult::kSomeFailed, 1, 0, 1));
+  EXPECT_TRUE(interpreter_comparator.jit_cache_.empty());
 }
 
 TEST_P(RunRoutinesTest, TwoNonParametricProcs) {

@@ -1340,6 +1340,110 @@ TEST_F(XlsIntTest, ArrayInitCharMinSigned) {
                     content, xabsl::SourceLocation::current());
 }
 
+TEST_F(XlsIntTest, SignedSlcConstOffsetSignExtends) {
+  const std::string content = R"(
+    #include "xls_int.h"
+    long long my_package(long long x) {
+      XlsInt<8, true> a = x;
+      return a.slc<4>(6).to_int() * 1000000LL +
+             a.slc<8>(2).to_int() * 10000LL +
+             a.slc<12>(6).to_int() * 100LL +
+             a.slc<4>(8).to_int() * 10LL +
+             a.slc<12>(9).to_int();
+    })";
+  RunAcDatatypeTest({{"x", -2}}, -1010111, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -128}}, -2320211, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", 64}}, 1160100, content,
+                    xabsl::SourceLocation::current());
+}
+
+TEST_F(XlsIntTest, SignedSlcDynamicOffsetSignExtends) {
+  const std::string content = R"(
+    #include "xls_int.h"
+    long long my_package(long long x, long long off) {
+      XlsInt<8, true> a = x;
+      return a.slc<4>(off).to_int() * 1000000LL +
+             a.slc<8>(off).to_int() * 1000LL +
+             a.slc<12>(off).to_int();
+    })";
+  RunAcDatatypeTest({{"x", -2}, {"off", 6}}, -1001001, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -128}, {"off", 2}}, -32032, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -128}, {"off", 6}}, -2002002, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -128}, {"off", 8}}, -1001001, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", 64}, {"off", 6}}, 1001001, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", 64}, {"off", 8}}, 0, content,
+                    xabsl::SourceLocation::current());
+}
+
+TEST_F(XlsIntTest, SignedOperatorIndexOutOfBoundsReturnsFalse) {
+  const std::string content = R"(
+    #include "xls_int.h"
+    long long my_package(long long x, long long idx) {
+      XlsInt<4, true> a = x;
+      const XlsInt<4, true> ca = a;
+      bool non_const_bit = static_cast<bool>(a[idx]);
+      bool const_bit = ca[idx];
+      return (static_cast<long long>(non_const_bit) << 1) |
+             static_cast<long long>(const_bit);
+    })";
+  RunAcDatatypeTest({{"x", -1}, {"idx", 3}}, 0b11, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -1}, {"idx", 4}}, 0b00, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -8}, {"idx", 4}}, 0b00, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -8}, {"idx", 3}}, 0b11, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", -8}, {"idx", 0}}, 0b00, content,
+                    xabsl::SourceLocation::current());
+}
+
+TEST_F(XlsIntTest, UnsignedWideSlcZeroExtends) {
+  const std::string content = R"(
+    #include "xls_int.h"
+    long long my_package(long long x, long long off) {
+      XlsInt<4, false> u = x;
+      return u.slc<8>(2).to_uint() * 10000LL +
+             u.slc<8>(4).to_uint() * 100LL +
+             u.slc<8>(off).to_uint();
+    })";
+  RunAcDatatypeTest({{"x", 0xF}, {"off", 0}}, 30015, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", 0xF}, {"off", 2}}, 30003, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", 0xF}, {"off", 4}}, 30000, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", 0xA}, {"off", 1}}, 20005, content,
+                    xabsl::SourceLocation::current());
+}
+
+TEST_F(XlsIntTest, MutatorsWithoutDardanellesPreserveClassicByValueBehavior) {
+  // Explicitly tests current classic XLS[cc] behavior, which does not include
+  // the normal reference return from mutators (so the chained second `set_slc`
+  // mutates a temporary copy rather than `a`).
+  const std::string content = R"(
+    #ifdef __DARDANELLES__
+    #error Test for non-dardanelles behavior
+    #endif
+    #include "xls_int.h"
+    unsigned int my_package(unsigned int x) {
+      XlsInt<8, false> a = x;
+      a.set_slc(0, XlsInt<4, false>(0xA)).set_slc(4, XlsInt<4, false>(0x5));
+      return a.to_uint();
+    })";
+  RunAcDatatypeTest({{"x", 0x00}}, 0x0a, content,
+                    xabsl::SourceLocation::current());
+  RunAcDatatypeTest({{"x", 0xff}}, 0xfa, content,
+                    xabsl::SourceLocation::current());
+}
+
 }  // namespace
 
 }  // namespace xlscc

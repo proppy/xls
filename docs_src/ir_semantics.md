@@ -260,6 +260,9 @@ Operation | Opcode      | Semantics
 
 Performs a bit-wise reduction operation on all bits of a single bits-typed
 operand, producing a single bit. For an operand of width 1, they act as no-ops.
+For a zero-width operand (`bits[0]`), each reduction returns the operation's
+identity element: `1` for `and_reduce`, and `0` for `or_reduce` and
+`xor_reduce`.
 
 **Syntax**
 
@@ -1386,10 +1389,10 @@ Value       | Type
 
 <!-- mdformat off(multiline table cells not supported in mkdocs) -->
 
-| Keyword   | Type              | Required | Default | Description                                                                   |
-| --------- | ----------------- | -------- | ------- | ----------------------------------------------------------------------------- |
-| `message` | `string`          | yes      |         | Message to include in raised error                                            |
-| `label`   | `optional string` | yes      |         | Label to associate with the assert statement in the generated (System)Verilog |
+| Keyword   | Type              | Required | Default | Description                                                                                                  |
+| --------- | ----------------- | -------- | ------- | ------------------------------------------------------------------------------------------------------------ |
+| `message` | `string`          | yes      |         | Message to include in raised error                                                                           |
+| `label`   | `optional string` | no       |         | Label to associate with the assert statement in the generated (System)Verilog. Must be non-empty if present. |
 
 <!-- mdformat on -->
 
@@ -1413,8 +1416,8 @@ Value       | Type
 **Keyword arguments**
 
 Keyword | Type     | Required | Default | Description
-------- | -------- | -------- | ------- | ---------------------------------
-`label` | `string` | yes      |         | Name associated with the counter.
+------- | -------- | -------- | ------- | ----------------------------------------------------
+`label` | `string` | yes      |         | Name associated with the counter. Must be non-empty.
 
 #### **`gate`**
 

@@ -43,8 +43,15 @@ absl::StatusOr<std::unique_ptr<Module>> LoadBuiltinStubs(FileTable& file_table);
 // Returns true if the given function is a builtin.
 bool IsBuiltin(const Function* node);
 
+// Returns true if `node` is the builtin `ChannelConfig::new` constructor stub.
+bool IsChannelConfigNew(const Function* node);
+
 // Returns whether `def` is the builtin `Source` or `Sink` definition.
 bool IsBuiltinIoObjectDef(const StructDefBase* def);
+
+// Returns whether `f` is a builtin `Source`/`Sink` method that sets up a
+// channel in `new()`: `bind`, `forward`, or `set_name`.
+bool IsChannelSetupMethod(const Function* f);
 
 // Returns the channel direction implied by `def` (`kIn` for `Source`, `kOut`
 // for `Sink`), or `std::nullopt` if `def` is not a builtin io object.

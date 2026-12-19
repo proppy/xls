@@ -13,7 +13,7 @@
 # limitations under the License.
 
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mklink", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load(":dist.bzl", "xls_release")
 
@@ -59,15 +59,12 @@ pkg_files(
     strip_prefix = strip_prefix.from_pkg(),
 )
 
-pkg_files(
+# Symlink lib/libxls.so -> ../libxls.so so both upstream root layout and
+# standard -Llib linker layout work without duplicating the shared library.
+pkg_mklink(
     name = "libxls_lib",
-    srcs = select({
-        "@platforms//os:osx": ["//xls/public:libxls.dylib"],
-        "//conditions:default": ["//xls/public:libxls.so"],
-    }),
-    attributes = pkg_attributes(mode = "0755"),
-    prefix = "lib",
-    strip_prefix = strip_prefix.files_only(),
+    link_name = "lib/libxls.so",
+    target = "../libxls.so",
 )
 
 pkg_files(
@@ -96,6 +93,7 @@ pkg_tar(
         "//xls/dslx:prove_quickcheck_main",
         "//xls/dslx/ir_convert:ir_converter_main",
         "//xls/dslx/lsp:dslx_ls",
+        "//xls/public:libxls.so",
         "//xls/tools:codegen_main",
         "//xls/tools:delay_info_main",
         "//xls/tools:opt_main",

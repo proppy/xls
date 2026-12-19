@@ -113,6 +113,7 @@ cc_library(
         "//xls/ir:bits",
         "//xls/ir:format_preference",
         "//xls/ir:format_strings",
+        "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/log",
@@ -467,6 +468,7 @@ cc_library(
         "//xls/dslx/type_system_v2:inference_table",
         "//xls/dslx/type_system_v2:inference_table_converter",
         "//xls/dslx/type_system_v2:trait_deriver",
+        "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/log",
@@ -475,6 +477,7 @@ cc_library(
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:optional_ref",
         "@abseil-cpp//absl/types:span",
     ],
 )
@@ -745,6 +748,7 @@ cc_binary(
         ":warning_kind",
         "//xls/common:exit_status",
         "//xls/common:init_xls",
+        "//xls/common/file:filesystem",
         "//xls/common/status:status_macros",
         "//xls/dslx/ir_convert:convert_options",
         "@abseil-cpp//absl/flags:flag",
@@ -997,6 +1001,16 @@ py_test(
     ],
 )
 
+py_test(
+    name = "parse_and_typecheck_dslx_main_test",
+    srcs = ["parse_and_typecheck_dslx_main_test.py"],
+    data = [":parse_and_typecheck_dslx_main"],
+    deps = [
+        "//xls/common:runfiles",
+        "@abseil-py//absl/testing:absltest",
+    ],
+)
+
 cc_library(
     name = "warning_kind",
     srcs = ["warning_kind.cc"],
@@ -1174,6 +1188,7 @@ cc_library(
     deps = [
         ":conversion_record",
         ":interp_value",
+        "//xls/common:attribute_data",
         "//xls/common/status:ret_check",
         "//xls/common/status:status_macros",
         "//xls/dslx/frontend:ast",

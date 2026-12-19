@@ -14,30 +14,28 @@
 
 #include "xls/scheduling/scheduling_options.h"
 
+#include <cmath>
 #include <cstdint>
-#include <limits>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
-#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "absl/strings/str_split.h"
 #include "ortools/math_opt/cpp/math_opt.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/estimators/delay_model/delay_estimator.h"
 #include "xls/estimators/delay_model/delay_estimators.h"
 #include "xls/ir/channel.h"
 #include "xls/ir/package.h"
+#include "xls/scheduling/io_constraint.h"
 #include "xls/solvers/solver.h"
 #include "xls/tools/scheduling_options_flags.pb.h"
 
@@ -142,8 +140,12 @@ absl::StatusOr<SchedulingOptions> OptionsFromFlagProto(
   scheduling_options.minimize_worst_case_throughput(
       proto.minimize_worst_case_throughput());
   if (proto.has_dynamic_throughput_objective_weight()) {
-    scheduling_options.dynamic_throughput_objective_weight(
-        proto.dynamic_throughput_objective_weight());
+    const double weight = proto.dynamic_throughput_objective_weight();
+    if (!std::isfinite(weight) || weight < 0.0) {
+      return absl::InvalidArgumentError(
+          "dynamic_throughput_objective_weight must be finite and >= 0.0");
+    }
+    scheduling_options.dynamic_throughput_objective_weight(weight);
   }
   if (proto.additional_input_delay_ps() != 0) {
     scheduling_options.additional_input_delay_ps(
@@ -165,48 +167,8 @@ absl::StatusOr<SchedulingOptions> OptionsFromFlagProto(
   }
 
   for (const std::string& c : proto.io_constraints()) {
-    std::vector<std::string> components = absl::StrSplit(c, ':');
-    if (components.size() != 6) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Could not parse IO constraint: `%s`", c));
-    }
-    auto parse_dir =
-        [&](const std::string& str) -> absl::StatusOr<IODirection> {
-      if (str == "send") {
-        return IODirection::kSend;
-      }
-      if (str == "recv") {
-        return IODirection::kReceive;
-      }
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Could not parse IO constraint: "
-                          "invalid channel direction in `%s`",
-                          c));
-    };
-    const std::string& source = components[0];
-    XLS_ASSIGN_OR_RETURN(IODirection source_dir, parse_dir(components[1]));
-    const std::string& target = components[2];
-    XLS_ASSIGN_OR_RETURN(IODirection target_dir, parse_dir(components[3]));
-    int64_t min_latency, max_latency;
-    if (components[4] == "none") {
-      min_latency = std::numeric_limits<int64_t>::min();
-    } else if (!absl::SimpleAtoi(components[4], &min_latency)) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Could not parse IO constraint: "
-                          "invalid minimum latency in `%s`",
-                          c));
-    }
-    if (components[5] == "none") {
-      max_latency = std::numeric_limits<int64_t>::max();
-    } else if (!absl::SimpleAtoi(components[5], &max_latency)) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Could not parse IO constraint: "
-                          "invalid maximum latency in `%s`",
-                          c));
-    }
-    IOConstraint constraint(source, source_dir, target, target_dir, min_latency,
-                            max_latency);
-    scheduling_options.add_constraint(constraint);
+    XLS_ASSIGN_OR_RETURN(IOConstraint constraint, ParseIOConstraint(c));
+    scheduling_options.add_constraint(std::move(constraint));
   }
   if (proto.receives_first_sends_last()) {
     scheduling_options.add_constraint(RecvsFirstSendsLastConstraint());
@@ -331,13 +293,12 @@ absl::StatusOr<SchedulingOptions> OptionsFromFlagProto(
   }
 
   if (proto.has_fdo_refinement_stochastic_ratio()) {
-    if (proto.fdo_refinement_stochastic_ratio() > 1.0 ||
-        proto.fdo_refinement_stochastic_ratio() <= 0.0) {
+    const float ratio = proto.fdo_refinement_stochastic_ratio();
+    if (std::isnan(ratio) || ratio <= 0.0f || ratio > 1.0f) {
       return absl::InvalidArgumentError(
           "refinement_stochastic_ratio must be <= 1.0 and > 0.0");
     }
-    scheduling_options.fdo_refinement_stochastic_ratio(
-        proto.fdo_refinement_stochastic_ratio());
+    scheduling_options.fdo_refinement_stochastic_ratio(ratio);
   }
 
   if (proto.has_fdo_path_evaluate_strategy()) {
@@ -365,7 +326,12 @@ absl::StatusOr<SchedulingOptions> OptionsFromFlagProto(
   scheduling_options.schedule_all_procs(proto.multi_proc());
 
   if (proto.has_sdc_solution_tolerance()) {
-    scheduling_options.sdc_solution_tolerance(proto.sdc_solution_tolerance());
+    const double tolerance = proto.sdc_solution_tolerance();
+    if (!std::isfinite(tolerance) || tolerance < 0.0) {
+      return absl::InvalidArgumentError(
+          "sdc_solution_tolerance must be finite and >= 0.0");
+    }
+    scheduling_options.sdc_solution_tolerance(tolerance);
   }
 
   if (proto.has_solver_type()) {

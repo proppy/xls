@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <ios>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -162,7 +163,7 @@ bool DslxInterpreterEvents::operator==(
       return false;
     }
   }
-  return true;
+  return emitted_strings_ == other.emitted_strings_;
 }
 
 // How much to indent the data value in the trace emitted when sending/receiving
@@ -252,6 +253,10 @@ void DslxInterpreterEvents::AddAssertMessage(const FileTable& file_table,
   AssertMessageProto* am = proto_.add_assert_msgs();
   am->set_message(std::string{msg});
   SetLocationProto(am->mutable_location(), file_table, source_location);
+}
+
+void DslxInterpreterEvents::AddEmittedString(std::string_view str) {
+  emitted_strings_.emplace_back(str);
 }
 
 std::vector<std::string> DslxInterpreterEvents::GetTraceMessageStrings() const {
@@ -492,6 +497,10 @@ absl::Status BytecodeInterpreter::EvalNextInstruction() {
     }
     case Bytecode::Op::kDup: {
       XLS_RETURN_IF_ERROR(EvalDup(bytecode));
+      break;
+    }
+    case Bytecode::Op::kEmitFmt: {
+      XLS_RETURN_IF_ERROR(EvalEmitFmt(bytecode));
       break;
     }
     case Bytecode::Op::kEq: {
@@ -751,8 +760,16 @@ absl::Status BytecodeInterpreter::EvalCall(const Bytecode& bytecode) {
 
   XLS_ASSIGN_OR_RETURN(const InterpValue::FnData* fn_data,
                        callee.GetFunction());
-  InterpValue::UserFnData user_fn_data =
-      std::get<InterpValue::UserFnData>(*fn_data);
+  InterpValue::UserFnData user_fn_data;
+  std::vector<InterpValue> curried_args;
+  if (std::holds_alternative<InterpValue::CurriedFnData>(*fn_data)) {
+    const InterpValue::CurriedFnData& curried_fn_data =
+        std::get<InterpValue::CurriedFnData>(*fn_data);
+    user_fn_data = curried_fn_data.user_fn_data;
+    curried_args = std::move(curried_fn_data.curried_args);
+  } else {
+    user_fn_data = std::get<InterpValue::UserFnData>(*fn_data);
+  }
   XLS_ASSIGN_OR_RETURN(Bytecode::InvocationData data,
                        bytecode.invocation_data());
 
@@ -797,14 +814,21 @@ absl::Status BytecodeInterpreter::EvalCall(const Bytecode& bytecode) {
   // the most recent value pushed. Handle that case first.
   std::optional<InterpValue> first_arg;
   int remaining_args = user_fn_data.function->params().size();
-  if (user_fn_data.function->IsMethod()) {
+  if (user_fn_data.function->IsMethod() && curried_args.empty()) {
     XLS_ASSIGN_OR_RETURN(first_arg, Pop());
     remaining_args--;
   }
-  XLS_ASSIGN_OR_RETURN(std::vector<InterpValue> args,
-                       PopArgsRightToLeft(remaining_args));
+  remaining_args -= curried_args.size();
+  std::vector<InterpValue> args;
+  args.reserve(user_fn_data.function->params().size());
+  XLS_ASSIGN_OR_RETURN(args, PopArgsRightToLeft(remaining_args));
+  if (!curried_args.empty()) {
+    // Curried args precede the args passed at the call site.
+    args.insert(args.begin(), std::make_move_iterator(curried_args.begin()),
+                std::make_move_iterator(curried_args.end()));
+  }
   if (first_arg.has_value()) {
-    args.insert(args.begin(), *first_arg);
+    args.insert(args.begin(), *std::move(first_arg));
   }
 
   // Emit a call trace message with function name and arguments at call time.
@@ -1005,6 +1029,20 @@ absl::Status BytecodeInterpreter::EvalMod(const Bytecode& bytecode) {
 absl::Status BytecodeInterpreter::EvalDup(const Bytecode& bytecode) {
   XLS_RET_CHECK(!stack_.empty());
   stack_.Push(stack_.PeekOrDie());
+  return absl::OkStatus();
+}
+
+absl::Status BytecodeInterpreter::EvalEmitFmt(const Bytecode& bytecode) {
+  XLS_ASSIGN_OR_RETURN(const Bytecode::TraceData* trace_data,
+                       bytecode.trace_data());
+  std::string emitted;
+  if (!trace_data->steps().empty()) {
+    XLS_ASSIGN_OR_RETURN(emitted, TraceDataToString(*trace_data, stack_));
+  }
+  if (events_.has_value()) {
+    events_->AddEmittedString(emitted);
+  }
+  stack_.Push(InterpValue::MakeUnit());
   return absl::OkStatus();
 }
 
@@ -1844,7 +1882,8 @@ absl::Status BytecodeInterpreter::RunBuiltinMap(const Bytecode& bytecode) {
   // If true, jump to top-of-loop, else create the result array.
   bytecodes.push_back(
       Bytecode(span, Bytecode::Op::kJumpRelIf,
-               Bytecode::JumpTarget(top_of_loop_index - bytecodes.size())));
+               Bytecode::JumpTarget(static_cast<int64_t>(top_of_loop_index) -
+                                    static_cast<int64_t>(bytecodes.size()))));
   bytecodes.push_back(Bytecode(span, Bytecode::Op::kCreateArray,
                                Bytecode::NumElements(elements->size())));
 

@@ -46,12 +46,14 @@
 #include "xls/ir/nodes.h"
 #include "xls/ir/op.h"
 #include "xls/ir/package.h"
+#include "xls/ir/proc.h"
 #include "xls/ir/register.h"
 #include "xls/ir/source_location.h"
 #include "xls/ir/state_element.h"
 #include "xls/ir/type.h"
 #include "xls/ir/value.h"
 #include "xls/ir/value_utils.h"
+#include "xls/passes/bdd_query_engine.h"
 #include "xls/passes/pass_base.h"
 
 namespace xls::codegen {
@@ -206,61 +208,157 @@ absl::StatusOr<Node*> AddPipelineRegisterFor(
   return CreatePipelineRegister(base_name, node, stage_index, block, options);
 }
 
+// Returns true if `next` can actually modify its state element (excluding no-op
+// self-writes and writes statically disabled by a literal-0 predicate).
+bool IsActiveStateWrite(const Next* next) {
+  return !IsNoOpNext(next) &&
+         !(next->predicate().has_value() && IsLiteralZero(*next->predicate()));
+}
+
+// Returns true if at least one predicate in `write_preds` is guaranteed to be
+// true on every activation. Checks pairwise syntactic complementarity first so
+// wide equality or complex predicate cones that saturate the BDD complexity
+// limit still resolve, falling back to a lazily initialized `BddQueryEngine`.
+absl::StatusOr<bool> AreWritePredicatesExhaustive(
+    ScheduledBlock* block, absl::Span<Node* const> write_preds,
+    std::unique_ptr<BddQueryEngine>& bdd_engine) {
+  if (HasComplementaryPredicates(write_preds)) {
+    return true;
+  }
+  if (bdd_engine == nullptr) {
+    bdd_engine = BddQueryEngine::MakeDefault();
+    XLS_RETURN_IF_ERROR(bdd_engine->Populate(block).status());
+  }
+  return bdd_engine->AtLeastOneNodeTrue(write_preds);
+}
+
+}  // namespace
+
 // Determine which stages are mutually exclusive with each other.
 //
 // Since each state element defines a mutual exclusive zone lasting from its
 // first read to its first write we can walk through the stage list updating
 // the mutual exclusion state.
-absl::StatusOr<ConcurrentStageGroups> CalculateConcurrentStages(
+absl::StatusOr<ConcurrentStageGroups>
+PipelineRegisterInsertionPass::CalculateConcurrentStages(
     ScheduledBlock* block) {
   ConcurrentStageGroups result(block->stages().size());
   if (block->source() == nullptr || !block->source()->IsProc()) {
     return result;
   }
 
-  // Find all the mutex regions created by unconditional state feedback.
-  absl::flat_hash_map<StateElement*, int64_t> read_by_stage;
-  absl::flat_hash_map<StateElement*, int64_t> first_write_stage;
-  for (Node* node : block->nodes()) {
-    if (!node->Is<Next>()) {
-      continue;
-    }
-    Next* next = node->As<Next>();
-    StateElement* state_element = next->state_element();
-    absl::Span<StateRead* const> state_reads =
-        block->source()->AsProcOrDie()->GetStateReadsByStateElement(
-            state_element);
-    if (state_reads.size() != 1 ||
-        state_reads.front()->predicate().has_value()) {
-      // If the state read is predicated, then it doesn't start a mutual
-      // exclusion zone.
-      continue;
-    }
-    StateRead* state_read = state_reads.front();
-    XLS_ASSIGN_OR_RETURN(read_by_stage[state_element],
-                         block->GetStageIndex(state_read));
-
-    XLS_ASSIGN_OR_RETURN(int64_t write_stage, block->GetStageIndex(next));
-    auto [it, inserted] =
-        first_write_stage.try_emplace(state_element, write_stage);
-    if (!inserted) {
-      it->second = std::min(it->second, write_stage);
+  // Find all the mutex regions guaranteed by unconditional state feedback.
+  // A state element with an unconditional read at `read_stage` and earliest
+  // active write at `first_write_stage > read_stage` creates a conservative
+  // mutex region `[read_stage .. mutex_end_stage]` over stages that cannot be
+  // occupied concurrently with `read_stage`:
+  //   - through `first_write_stage` when active writes are exhaustive (every
+  //     activation must reach at least `first_write_stage` before its write
+  //     completes and unblocks `read_stage`), or
+  //   - through `min(first_write_stage, latest_pred_stage)` otherwise, which is
+  //     a conservative bound for lowerings that unblock `read_stage` once no
+  //     active write remains possible (assuming each write's predicate node is
+  //     treated conservatively as `1` before the stage where that node is
+  //     computed, rather than decomposing sub-expressions early).
+  //
+  // No-op self-writes (`IsNoOpNext`) and literal-0-predicated writes are
+  // excluded because they do not mutate the state register and cannot be relied
+  // on to keep `read_stage` stalled.
+  absl::flat_hash_map<StateElement*, int64_t> unconditional_read_stage;
+  absl::flat_hash_map<StateElement*, std::vector<Next*>> non_noop_writes;
+  for (const auto& [stage_index, stage] : iter::enumerate(block->stages())) {
+    for (Node* node : stage) {
+      if (node->Is<StateRead>()) {
+        StateRead* sr = node->As<StateRead>();
+        if (!sr->predicate().has_value() ||
+            IsLiteralUnsignedOne(*sr->predicate())) {
+          // `block->stages()` is visited in ascending order, so the first
+          // insertion records the earliest unconditional read stage.
+          unconditional_read_stage.try_emplace(
+              sr->state_element(), static_cast<int64_t>(stage_index));
+        }
+      } else if (node->Is<Next>()) {
+        Next* next = node->As<Next>();
+        if (IsActiveStateWrite(next)) {
+          non_noop_writes[next->state_element()].push_back(next);
+        }
+      }
     }
   }
-  for (const auto& [state_element, read_stage] : read_by_stage) {
-    auto write_stage_it = first_write_stage.find(state_element);
-    if (write_stage_it == first_write_stage.end()) {
-      // This state element is never written, so it doesn't create a mutex
-      // region. (It should be optimized away elsewhere.)
+  std::unique_ptr<BddQueryEngine> bdd_engine;
+  for (StateElement* state_element :
+       block->source()->AsProcOrDie()->StateElements()) {
+    auto read_it = unconditional_read_stage.find(state_element);
+    if (read_it == unconditional_read_stage.end()) {
       continue;
     }
-    int64_t write_stage = write_stage_it->second;
+    const int64_t read_stage = read_it->second;
+    auto writes_it = non_noop_writes.find(state_element);
+    if (writes_it == non_noop_writes.end() || writes_it->second.empty()) {
+      continue;
+    }
+    const std::vector<Next*>& writes = writes_it->second;
+    int64_t first_write_stage = block->stages().size();
+    for (Next* next : writes) {
+      XLS_ASSIGN_OR_RETURN(int64_t next_stage, block->GetStageIndex(next));
+      first_write_stage = std::min(first_write_stage, next_stage);
+    }
+    if (first_write_stage <= read_stage) {
+      continue;
+    }
+    bool writes_are_exhaustive = false;
+    int64_t latest_pred_stage = 0;
+    std::vector<Node*> write_preds;
+    for (Next* next : writes) {
+      if (!next->predicate().has_value() ||
+          IsLiteralUnsignedOne(*next->predicate())) {
+        writes_are_exhaustive = true;
+        break;
+      }
+      Node* pred = *next->predicate();
+      // Keep the outer `Gate` in `write_preds` for exhaustiveness: clock-gated
+      // `kObservableGate` flops can retain a stale 0 when their condition is
+      // false, whereas unwrapping only for `latest_pred_stage` is conservative
+      // and matches `CreatePipelineRegister` stripping the gate on
+      // `rw->data()`.
+      write_preds.push_back(pred);
+      Node* unwrapped_pred = pred;
+      while (unwrapped_pred->Is<Gate>() &&
+             unwrapped_pred->As<Gate>()->gate_type() ==
+                 GateType::kObservableGate) {
+        unwrapped_pred = unwrapped_pred->As<Gate>()->data();
+      }
+      // Unstaged predicates (e.g., literals--including after unwrapping a
+      // `kObservableGate`--or unstaged ports) are already available at Stage 0,
+      // so they do not extend `latest_pred_stage`; other staged writes on the
+      // same state element may still force stalling through their own stage.
+      if (block->IsStaged(unwrapped_pred)) {
+        XLS_ASSIGN_OR_RETURN(int64_t pred_stage,
+                             block->GetStageIndex(unwrapped_pred));
+        latest_pred_stage = std::max(latest_pred_stage, pred_stage);
+      }
+    }
+    // When every write predicate is resolved before `first_write_stage`, we can
+    // only extend the mutex region past `latest_pred_stage` if the writes are
+    // exhaustive (otherwise an activation known not to write may stop stalling
+    // `read_stage` once it passes `latest_pred_stage`).
+    if (!writes_are_exhaustive && latest_pred_stage < first_write_stage) {
+      XLS_ASSIGN_OR_RETURN(
+          writes_are_exhaustive,
+          AreWritePredicatesExhaustive(block, write_preds, bdd_engine));
+    }
+    const int64_t mutex_end_stage =
+        writes_are_exhaustive ? first_write_stage
+                              : std::min(first_write_stage, latest_pred_stage);
+    if (mutex_end_stage <= read_stage) {
+      continue;
+    }
     VLOG(2) << "State element " << state_element->name()
             << " creates a mutex region from stage " << read_stage
-            << " to stage " << write_stage;
-    for (int64_t i = read_stage; i < write_stage; ++i) {
+            << " to stage " << mutex_end_stage;
+    for (int64_t i = read_stage; i < mutex_end_stage; ++i) {
       // NB <= since end is inclusive.
-      for (int64_t j = i + 1; j <= write_stage; ++j) {
+      for (int64_t j = i + 1; j <= mutex_end_stage; ++j) {
         result.MarkMutuallyExclusive(i, j);
       }
     }
@@ -269,25 +367,21 @@ absl::StatusOr<ConcurrentStageGroups> CalculateConcurrentStages(
   return result;
 }
 
-}  // namespace
-
 absl::StatusOr<bool> PipelineRegisterInsertionPass::InsertPipelineRegisters(
     ScheduledBlock* block, const BlockConversionPassOptions& options) const {
   XLS_ASSIGN_OR_RETURN(ConcurrentStageGroups concurrent_stages,
                        CalculateConcurrentStages(block));
 
-  // Map of StateElement -> earliest stage index containing a Next for it.
-  // This is used to determine if a StateRead's lifetime can be extended.
+  // Map of StateElement -> earliest stage index containing an active Next for
+  // it. This is used to determine if a StateRead's lifetime can be extended.
   absl::flat_hash_map<StateElement*, int64_t> earliest_next_stage;
-  for (Node* node : block->nodes()) {
-    if (node->Is<Next>()) {
-      Next* next = node->As<Next>();
-      StateElement* state_element = next->state_element();
-      int64_t stage = *block->GetStageIndex(next);
-      auto [it, inserted] =
-          earliest_next_stage.try_emplace(state_element, stage);
-      if (!inserted) {
-        it->second = std::min(it->second, stage);
+  for (const auto& [stage_index, stage] : iter::enumerate(block->stages())) {
+    for (Node* node : stage) {
+      if (node->Is<Next>() && IsActiveStateWrite(node->As<Next>())) {
+        // `block->stages()` is visited in ascending order, so the first
+        // insertion records the earliest active Next stage.
+        earliest_next_stage.try_emplace(node->As<Next>()->state_element(),
+                                        static_cast<int64_t>(stage_index));
       }
     }
   }

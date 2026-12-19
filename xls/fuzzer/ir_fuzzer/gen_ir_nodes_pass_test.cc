@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "xls/common/status/matchers.h"
 #include "xls/fuzzer/ir_fuzzer/fuzz_program.pb.h"
@@ -23,6 +26,7 @@
 #include "xls/ir/bits.h"
 #include "xls/ir/ir_matcher.h"
 #include "xls/ir/lsb_or_msb.h"
+#include "xls/ir/node.h"
 
 namespace m = ::xls::op_matchers;
 
@@ -994,8 +998,80 @@ TEST(GenIrNodesPassTest, EmptyConcat) {
         }
       )");
   auto expected_ir_node =
-      m::Add(m::ZeroExt(m::Concat(m::Literal(UBits(0, 64)))),
-             m::ZeroExt(m::Concat(m::Literal(UBits(0, 64)))));
+      m::Add(m::ZeroExt(m::Concat()), m::ZeroExt(m::Concat()));
+  XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
+}
+
+TEST(GenIrNodesPassTest, EmptyConcatConsumedByOps) {
+  std::string proto_string = R"(
+    combine_list_method: TUPLE_LIST_METHOD
+    fuzz_ops {
+      concat {
+      }
+    }
+    fuzz_ops {
+      sign_extend {
+        operand_idx { list_idx: 0 }
+        bit_width: 4
+      }
+    }
+    fuzz_ops {
+      bit_slice {
+        operand_idx { list_idx: 0 }
+        start: 5
+        bit_width: 3
+      }
+    }
+    fuzz_ops {
+      select {
+        selector_idx { list_idx: 0 }
+        cases_and_default_type {
+          bits { bit_width: 4 }
+        }
+      }
+    }
+    fuzz_ops {
+      one_hot_select {
+        selector_idx { list_idx: 0 }
+        case_idxs { list_idx: 1 }
+        cases_type {
+          bits { bit_width: 4 }
+        }
+      }
+    }
+    fuzz_ops {
+      priority_select {
+        selector_idx { list_idx: 0 }
+        case_idxs { list_idx: 1 }
+        default_value_idx { list_idx: 1 }
+        cases_and_default_type {
+          bits { bit_width: 4 }
+        }
+      }
+    }
+    fuzz_ops {
+      add {
+        lhs_idx { list_idx: 0 }
+        rhs_idx { list_idx: 0 }
+        operands_type {
+          bit_width: 4
+          coercion_method {
+            change_bit_width_method {
+              increase_width_method: SIGN_EXTEND_METHOD
+            }
+          }
+        }
+      }
+    }
+  )";
+  auto empty_concat = m::Concat();
+  auto expected_ir_node = m::Tuple(
+      empty_concat, m::ZeroExt(empty_concat),
+      m::BitSlice(empty_concat, /*start=*/0, /*width=*/0),
+      m::Select(empty_concat, {m::Literal(UBits(0, 4))}),
+      m::OneHotSelect(m::ZeroExt(empty_concat), {m::ZeroExt(empty_concat)}),
+      m::PrioritySelect(empty_concat, /*cases=*/{}, m::ZeroExt(empty_concat)),
+      m::Add(m::ZeroExt(empty_concat), m::ZeroExt(empty_concat)));
   XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
 }
 
@@ -2127,6 +2203,57 @@ TEST(GenIrNodesPassTest, SelectNeedingDefault) {
   XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
 }
 
+TEST(GenIrNodesPassTest, SelectWith64BitSelectorAndManyCases) {
+  // 64 cases can never cover a 64-bit selector, so a default is required.
+  std::string case_idxs;
+  for (int64_t i = 0; i < 64; ++i) {
+    absl::StrAppend(&case_idxs, "case_idxs { list_idx: 1 }\n");
+  }
+  std::string proto_string = absl::StrFormat(
+      R"(
+        combine_list_method: LAST_ELEMENT_METHOD
+        fuzz_ops {
+          param {
+            type {
+              bits {
+                bit_width: 64
+              }
+            }
+          }
+        }
+        fuzz_ops {
+          param {
+            type {
+              bits {
+                bit_width: 10
+              }
+            }
+          }
+        }
+        fuzz_ops {
+          select {
+            selector_idx {
+              list_idx: 0
+            }
+            %s
+            default_value_idx {
+              list_idx: 1
+            }
+            cases_and_default_type {
+              bits {
+                bit_width: 10
+              }
+            }
+          }
+        }
+      )",
+      case_idxs);
+  std::vector<testing::Matcher<const Node*>> expected_cases(64, m::Param("p1"));
+  auto expected_ir_node =
+      m::Select(m::Param("p0"), expected_cases, m::Param("p1"));
+  XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
+}
+
 TEST(GenIrNodesPassTest, OneHotOp) {
   std::string proto_string = absl::StrFormat(
       R"(
@@ -2301,7 +2428,39 @@ TEST(GenIrNodesPassTest, OneHotSelectWithLargeSelectorWidth) {
           }
         }
       )");
-  auto expected_ir_node = m::OneHotSelect(m::Literal(0, 1), {m::Param("p1")});
+  auto expected_ir_node =
+      m::OneHotSelect(m::BitSlice(m::Param("p0"), 0, 1), {m::Param("p1")});
+  XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
+}
+
+TEST(GenIrNodesPassTest, OneHotSelectWithNoCases) {
+  std::string proto_string = absl::StrFormat(
+      R"(
+        combine_list_method: LAST_ELEMENT_METHOD
+        fuzz_ops {
+          param {
+            type {
+              bits {
+                bit_width: 4
+              }
+            }
+          }
+        }
+        fuzz_ops {
+          one_hot_select {
+            selector_idx {
+              list_idx: 0
+            }
+            cases_type {
+              bits {
+                bit_width: 8
+              }
+            }
+          }
+        }
+      )");
+  auto expected_ir_node =
+      m::OneHotSelect(m::BitSlice(m::Param("p0"), 0, 1), {m::Literal(0, 8)});
   XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
 }
 
@@ -2473,8 +2632,8 @@ TEST(GenIrNodesPassTest, PrioritySelectWithLargeSelectorWidth) {
           }
         }
       )");
-  auto expected_ir_node =
-      m::PrioritySelect(m::Literal(0, 1), {m::Param("p1")}, m::Param("p1"));
+  auto expected_ir_node = m::PrioritySelect(m::BitSlice(m::Param("p0"), 0, 1),
+                                            {m::Param("p1")}, m::Param("p1"));
   XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
 }
 
@@ -2732,7 +2891,7 @@ TEST(GenIrNodesPassTest, MatchTrueOp) {
   auto expected_ir_node = m::PrioritySelect(
       m::Concat(m::BitSlice(m::Param("p2"), 0, 1),
                 m::BitSlice(m::Param("p0"), 0, 1)),
-      {m::BitSlice(m::Param("p0"), 0, 1), m::BitSlice(m::Param("p2"), 0, 1)},
+      {m::BitSlice(m::Param("p1"), 0, 1), m::BitSlice(m::Param("p3"), 0, 1)},
       m::BitSlice(m::Param("p3"), 0, 1));
   XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
 }
@@ -3501,6 +3660,94 @@ TEST(GenIrNodesPassTest, GateOp) {
       )");
   auto expected_ir_node =
       m::Gate(m::BitSlice(m::Param("p0"), 0, 1), m::Param("p1"));
+  XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
+}
+
+TEST(GenIrNodesPassTest, GateOpWithTupleData) {
+  std::string proto_string =
+      R"(
+        combine_list_method: LAST_ELEMENT_METHOD
+        fuzz_ops {
+          param {
+            type {
+              bits {
+                bit_width: 1
+              }
+            }
+          }
+        }
+        fuzz_ops {
+          param {
+            type {
+              tuple {
+                tuple_elements {
+                  bits {
+                    bit_width: 8
+                  }
+                }
+                tuple_elements {
+                  bits {
+                    bit_width: 4
+                  }
+                }
+              }
+            }
+          }
+        }
+        fuzz_ops {
+          gate {
+            condition_idx {
+              list_idx: 0
+            }
+            data_idx {
+              list_idx: 1
+            }
+          }
+        }
+      )";
+  auto expected_ir_node = m::Gate(m::Param("p0"), m::Param("p1"));
+  XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
+}
+
+TEST(GenIrNodesPassTest, GateOpWithArrayData) {
+  std::string proto_string =
+      R"(
+        combine_list_method: LAST_ELEMENT_METHOD
+        fuzz_ops {
+          param {
+            type {
+              bits {
+                bit_width: 1
+              }
+            }
+          }
+        }
+        fuzz_ops {
+          param {
+            type {
+              array {
+                array_size: 2
+                array_element {
+                  bits {
+                    bit_width: 8
+                  }
+                }
+              }
+            }
+          }
+        }
+        fuzz_ops {
+          gate {
+            condition_idx {
+              list_idx: 0
+            }
+            data_idx {
+              list_idx: 1
+            }
+          }
+        }
+      )";
+  auto expected_ir_node = m::Gate(m::Param("p0"), m::Param("p1"));
   XLS_ASSERT_OK(EquateProtoToIrTest(proto_string, expected_ir_node));
 }
 

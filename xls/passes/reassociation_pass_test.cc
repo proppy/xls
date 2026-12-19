@@ -159,6 +159,18 @@ class ReassociationPassTest : public IrTestBase {
   }
 };
 
+TEST_F(ReassociationPassTest, ZeroWidthAddAndSub) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(0));
+  BValue y = fb.Param("y", p->GetBitsType(0));
+  fb.Tuple({fb.Add(x, y), fb.Subtract(x, y)});
+  XLS_ASSERT_OK(fb.Build().status());
+
+  // Exercise overflow analysis without first simplifying the operands.
+  EXPECT_THAT(Run(p.get()), IsOkAndHolds(false));
+}
+
 TEST_F(ReassociationPassTest, SingleAdd) {
   auto p = CreatePackage();
   FunctionBuilder fb(TestName(), p.get());
@@ -1542,6 +1554,16 @@ TEST_F(ReassociationPassTest, NegateNotPulledUpThroughSignExtend) {
   //     f->return_value(),
   //     m::Sub(m::Add(m::Param("x3"), m::Param("x4")),
   //            m::Add(m::Add(m::Param("x1"), m::Literal()), m::Param("x2"))));
+}
+
+TEST_F(ReassociationPassTest, ZeroWidthZeroExtend) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  fb.ZeroExtend(fb.Param("x", p->GetBitsType(0)), 0);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  ScopedVerifyEquivalence sve(f);
+  EXPECT_THAT(Run(p.get()), IsOkAndHolds(false));
+  EXPECT_THAT(f->return_value(), m::ZeroExt(m::Param("x")));
 }
 
 void IrFuzzReassociation(FuzzPackageWithArgs fuzz_package_with_args) {

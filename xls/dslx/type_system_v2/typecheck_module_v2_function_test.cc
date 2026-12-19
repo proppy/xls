@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,6 +30,7 @@
 #include "absl/strings/str_format.h"
 #include "xls/common/status/matchers.h"
 #include "xls/dslx/create_import_data.h"
+#include "xls/dslx/frontend/ast.h"
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/type_system/typecheck_test_utils.h"
 #include "xls/dslx/type_system_v2/matchers.h"
@@ -1028,10 +1030,10 @@ fn main() -> u32 {
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("not public")));
 }
 
-TEST(TypecheckV2FunctionTest, DISABLED_UseFunction) {
+TEST(TypecheckV2FunctionTest, UseFunction) {
   constexpr std::string_view kImported = R"(
 pub fn get_val() -> u5[3] {
-  u5[3]:[1, 2, 3]
+  [1, 2, 3]
 }
 )";
   constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
@@ -1047,8 +1049,39 @@ fn main() -> u5 {
   auto vfs = std::make_unique<FakeFilesystem>(
       files, /*cwd=*/std::filesystem::path("/"));
   ImportData import_data = CreateImportDataForTest(std::move(vfs));
-  EXPECT_THAT(TypecheckV2(kProgram, "fake_main_path", &import_data),
-              IsOkAndHolds(HasTypeInfo(HasNodeWithType("get_val()[1]", "u5"))));
+  EXPECT_THAT(
+      TypecheckV2(kProgram, "fake_main_path", &import_data),
+      IsOkAndHolds(HasTypeInfo(HasNodeWithType("get_val()[1]", "uN[5]"))));
+}
+
+TEST(TypecheckV2FunctionTest, UseConstantAsConstexprInTypePositions) {
+  constexpr std::string_view kImported = R"(
+pub const WIDTH = u32:16;
+
+pub fn double_n<N: u32>(x: uN[N]) -> uN[N] { x + x }
+)";
+  constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
+use imported::WIDTH;
+use imported::double_n;
+
+type LocalAlias = uN[WIDTH];
+
+fn with_default<N: u32 = {WIDTH}>() -> u32 { N }
+
+fn use_as_type_alias_bitwidth() -> LocalAlias { 1 }
+
+fn use_as_parametric_default() -> u32 { with_default() }
+
+fn use_as_explicit_parametric() -> u16 { double_n<WIDTH>(21) }
+)";
+  absl::flat_hash_map<std::filesystem::path, std::string> files = {
+      {std::filesystem::path("/imported.x"), std::string(kImported)},
+      {std::filesystem::path("/fake_main_path.x"), std::string(kProgram)},
+  };
+  auto vfs = std::make_unique<FakeFilesystem>(
+      files, /*cwd=*/std::filesystem::path("/"));
+  ImportData import_data = CreateImportDataForTest(std::move(vfs));
+  XLS_EXPECT_OK(TypecheckV2(kProgram, "fake_main_path", &import_data).status());
 }
 
 TEST(TypecheckV2FunctionTest,
@@ -1071,6 +1104,45 @@ proc Foo<N: u32> {
     }
 }
 proc Bar = Foo<16>;)"));
+}
+
+TEST(TypecheckV2FunctionTest, UseProcSpawned) {
+  constexpr std::string_view kImported = R"(
+pub proc Doubler {
+    in_r: chan<u32> in,
+    out_s: chan<u32> out
+}
+
+impl Doubler {
+    fn new(in_r: chan<u32> in, out_s: chan<u32> out) -> Self {
+        Doubler { in_r, out_s }
+    }
+    fn next(self) {
+        let (tok, v) = recv(join(), self.in_r);
+        send(tok, self.out_s, v * 2);
+    }
+}
+)";
+  constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
+use imported::Doubler;
+
+proc Main {}
+impl Main {
+    fn new() -> Self {
+        let (in_s, in_r) = chan<u32>("in");
+        let (out_s, out_r) = chan<u32>("out");
+        Doubler::new(in_r, out_s).spawn();
+        Main {}
+    }
+})";
+  absl::flat_hash_map<std::filesystem::path, std::string> files = {
+      {std::filesystem::path("/imported.x"), std::string(kImported)},
+      {std::filesystem::path("/fake_main_path.x"), std::string(kProgram)},
+  };
+  auto vfs = std::make_unique<FakeFilesystem>(
+      files, /*cwd=*/std::filesystem::path("/"));
+  ImportData import_data = CreateImportDataForTest(std::move(vfs));
+  XLS_EXPECT_OK(TypecheckV2(kProgram, "fake_main_path", &import_data).status());
 }
 
 TEST(TypecheckV2FunctionTest, ProcAliasTargetingBuiltinFails) {
@@ -1312,6 +1384,65 @@ fn f(x: u2, flag: bool) -> u2 {
               TypecheckSucceeds(::testing::_));
 }
 
+TEST(TypecheckV2FunctionTest, TabulateRowMdFnUnknownFunctionFails) {
+  EXPECT_THAT(
+      R"(
+#[tabulate(row_md_fn=does_not_exist)]
+fn add(a: u3, b: u3) -> u3 {
+    a + b
+}
+)",
+      TypecheckFails(HasSubstr("unknown row_md_fn `does_not_exist`")));
+}
+
+TEST(TypecheckV2FunctionTest, TabulateRowMdFnSelfReferenceFails) {
+  EXPECT_THAT(
+      R"(
+#[tabulate(row_md_fn=add)]
+fn add(a: u3, b: u3) -> u3 {
+    a + b
+}
+)",
+      TypecheckFails(
+          HasSubstr("tabulate row_md_fn `add` cannot be the tabulated "
+                    "function itself")));
+}
+
+TEST(TypecheckV2FunctionTest, TabulateEmptyHeadersFails) {
+  EXPECT_THAT(
+      R"(
+#[tabulate(headers="   ")]
+fn add(a: u3, b: u3) -> u3 {
+    a + b
+}
+)",
+      TypecheckFails(
+          HasSubstr("tabulate attribute 'headers' cannot be empty")));
+}
+
+TEST(TypecheckV2FunctionTest, TabulateHeadersWithoutRowMdFnCountMismatchFails) {
+  EXPECT_THAT(
+      R"(
+#[tabulate(headers="A | B")]
+fn add(a: u3, b: u3) -> u3 {
+    a + b
+}
+)",
+      TypecheckFails(
+          HasSubstr("tabulate attribute header count (2) does not match column "
+                    "count (3) for function `add`")));
+}
+
+TEST(TypecheckV2FunctionTest, EmitFmtArgCountMismatchFails) {
+  EXPECT_THAT(
+      R"(
+fn fmt(a: u3) {
+    emit_fmt!("{} | {}", a);
+}
+)",
+      TypecheckFails(HasSubstr("emit_fmt! macro expects 2 argument(s)")));
+}
+
 TEST(TypecheckV2FunctionTest, CallingTestUtilitySucceeds) {
   EXPECT_THAT(R"(
 #[cfg(test)]
@@ -1384,6 +1515,399 @@ const_assert!(X == imported::MyEnum::A);
   ImportData import_data = CreateImportDataForTest();
   XLS_EXPECT_OK(TypecheckV2(kImported, "imported", &import_data));
   XLS_EXPECT_OK(TypecheckV2(kProgram, "main", &import_data));
+}
+
+TEST(TypecheckV2FunctionTest, UserDefinedMapTest) {
+  XLS_EXPECT_OK(TypecheckV2(
+      R"(
+fn not_map(arr: u32[5], f: fn(u32) -> u32) -> u32[5] {
+  for (i, ret) in u32:0..5 {
+    update(ret, i, f(i))
+  } (arr)
+}
+
+fn double(i: u32) -> u32 {
+  i * 2
+}
+
+fn add_one(i: u32) -> u32 {
+  i + 1
+}
+
+const M = not_map(u32:0..5, double);
+const_assert!(M == [0, 2, 4, 6, 8]);
+const MAP_AGAIN = not_map(u32:0..5, add_one);
+const_assert!(MAP_AGAIN == [1, 2, 3, 4, 5]);
+)"));
+}
+
+// TODO(erinzmoore): Support this case.
+TEST(TypecheckV2FunctionTest,
+     DISABLED_UserDefinedFunctionTakesFunctionAndParameters) {
+  XLS_EXPECT_OK(TypecheckV2(
+      R"(
+fn double(i: u32) -> u32 {
+  i * 2
+}
+
+struct my_struct {
+  value: u32,
+}
+
+impl my_struct {
+  fn add(self, i: u32) -> u32 {
+    i + self.value
+  }
+}
+
+fn takes_fn_and_params(f: fn(u32) -> u32, y: u16, x: u32) -> u32 {
+  f(x)
+}
+
+const STRUCT_PARAM = takes_fn_and_params(my_struct{value: 20}.add, 0, 3);
+const_assert!(STRUCT_PARAM == 23);
+
+const LAMBDA = takes_fn_and_params(|i: u32| -> u32 { i * 2 }, 0, 3);
+const_assert!(LAMBDA == 6);
+
+const FN = takes_fn_and_params(double, 0,  3);
+const_assert!(FN == 6);
+)"));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamWithNamedFunctionArg) {
+  EXPECT_THAT(
+      R"(
+fn add_two(x: u32) -> u32 {
+  x + 2
+}
+
+fn add_three(x: u32) -> u32 {
+  x + 3
+}
+
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn main() -> u32 {
+  apply(add_two, 5)
+}
+
+const_assert!(main() == 7);
+const_assert!(apply(add_three, 5) == 8);
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> uN[32]")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamWithColonRefFunctionArg) {
+  EXPECT_THAT(
+      R"(
+struct S {}
+
+impl S {
+  fn add_two(x: u32) -> u32 {
+    x + 2
+  }
+}
+
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn main() -> u32 {
+  apply(S::add_two, 5)
+}
+
+const_assert!(main() == 7);
+const_assert!(apply(S::add_two, 6) == 8);
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> uN[32]")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamWithLambda) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn main() -> u32 {
+  apply(|i: u32| -> u32 { i + 2 }, 6)
+}
+
+const_assert!(main() == 8);
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> uN[32]")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamWithLambdaMismatchedReturnType) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32) -> u16, x: u32) -> u16 {
+  f(x)
+}
+
+fn main() -> u16 {
+  apply(|i: u32| -> u32 { i + 2 }, 6)
+}
+
+const_assert!(main() == 8);
+)",
+      TypecheckFails(HasSizeMismatch("u16", "u32")));
+}
+
+// TODO(erinzmoore): Support this case.
+TEST(TypecheckV2FunctionTest, DISABLED_FunctionalParamWithNoArgs) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn() -> u32) -> u32 {
+  f()
+}
+
+fn main() -> u32 {
+  apply(|| -> u32 { 7 })
+}
+
+const_assert!(main() == 7);
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> uN[32]")));
+}
+
+TEST(TypecheckV2FunctionTest, MultipleFunctionalParamsNamed) {
+  EXPECT_THAT(
+      R"(
+fn apply_both(f: fn(u32) -> u32, g: fn(u32) -> u32, x: u32) -> u32 {
+  g(f(x))
+}
+
+fn my_f(i: u32) -> u32 {
+  i + 1
+}
+
+fn my_g(i: u32) -> u32 {
+  i * 2
+}
+
+fn main() -> u32 {
+  apply_both(my_f, my_g, 5)
+}
+
+const_assert!(main() == 12);
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> uN[32]")));
+}
+
+// TODO(erinzmoore): Support this case.
+TEST(TypecheckV2FunctionTest, DISABLED_MultipleFunctionalParams) {
+  EXPECT_THAT(
+      R"(
+fn apply_both(f: fn(u32) -> u32, g: fn(u32) -> u32, x: u32) -> u32 {
+  g(f(x))
+}
+
+fn main() -> u32 {
+  apply_both(|i| -> u32 { i + 1 }, |i| -> u32 { i * 2 }, 5)
+}
+
+const_assert!(main() == 12);
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> uN[32]")));
+}
+
+// TODO(erinzmoore): Support this case.
+TEST(TypecheckV2FunctionTest, DISABLED_ParametricFunctionWithFunctionalParam) {
+  EXPECT_THAT(
+      R"(
+fn apply<N: u32>(f: fn(uN[N]) -> uN[N], x: uN[N]) -> uN[N] {
+  f(x)
+}
+
+const ONE = apply(|i| -> u16 { i + 1 }, u16:5);
+const TWO = apply(|i| -> u24 { i + 1 }, u24:5);
+const_assert!(ONE == u16:6);
+const_assert!(TWO == u24:6);
+)",
+      TypecheckSucceeds(AllOf(HasNodeWithType("ONE", "uN[16]"),
+                              HasNodeWithType("TWO", "uN[24]"))));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamReturningUnit) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32), x: u32) {
+  f(x)
+}
+
+fn main() {
+  apply(|i| -> () { () }, 5)
+}
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> ()")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamArgTypeMismatch) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn main() -> u32 {
+  apply(|i: u16| -> u32 { i as u32 }, 5)
+}
+)",
+      TypecheckFails(HasSizeMismatch("u16", "u32")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamReturnTypeMismatch) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn main() -> u32 {
+  apply(|i| -> u16 { i as u16 }, 5)
+}
+)",
+      TypecheckFails(HasSizeMismatch("u16", "u32")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamPassedNonFunction) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn main() -> u32 {
+  apply(u32:1, 5)
+}
+)",
+      TypecheckFails(HasTypeMismatch("(u32) -> u32", "u32")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamArgCountMismatch) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn main() -> u32 {
+  apply(|i, j| -> u32 { i + j }, 5)
+}
+)",
+      TypecheckFails(HasSubstr("Expected 1 argument(s) but got 2.")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamCalledWithWrongArgType) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32) -> u32, x: u16) -> u32 {
+  f(x)
+}
+)",
+      TypecheckFails(HasSizeMismatch("u16", "u32")));
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamPreservesOriginalAstParentage) {
+  XLS_ASSERT_OK_AND_ASSIGN(TypecheckResult result, TypecheckV2(R"(
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+  f(x)
+}
+
+fn add_one(x: u32) -> u32 {
+  x + 1
+}
+
+fn main() -> u32 {
+  apply(add_one, 5)
+}
+)"));
+  std::optional<Function*> apply_fn = result.tm.module->GetFunction("apply");
+  ASSERT_TRUE(apply_fn.has_value());
+  const Param* f_param = (*apply_fn)->params()[0];
+  EXPECT_EQ(f_param->name_def()->parent(), f_param);
+  const auto* fn_type =
+      f_param->type_annotation()->AsAnnotation<FunctionTypeAnnotation>();
+  EXPECT_EQ(fn_type->param_types()[0]->parent(), fn_type);
+  EXPECT_EQ(fn_type->return_type()->parent(), fn_type);
+}
+
+TEST(TypecheckV2FunctionTest, FunctionalParamReturningEnumWithColonRefArg) {
+  EXPECT_THAT(
+      R"(
+enum MyEnum : u2 {
+  A = 0,
+  B = 1,
+}
+
+struct S {}
+
+impl S {
+  fn make_enum(x: u2) -> MyEnum {
+    if x == 0 { MyEnum::A } else { MyEnum::B }
+  }
+}
+
+fn apply_enum(f: fn(u2) -> MyEnum, x: u2) -> MyEnum {
+  f(x)
+}
+
+const R = apply_enum(S::make_enum, 1);
+const_assert!(R == MyEnum::B);
+)",
+      TypecheckSucceeds(
+          AllOf(HasNodeWithType("R", "MyEnum"),
+                HasNodeWithType("S::make_enum", "(uN[2]) -> MyEnum"))));
+}
+
+TEST(TypecheckV2FunctionTest,
+     FunctionalParamWithConstexprMethodAndStaticImplAttr) {
+  EXPECT_THAT(
+      R"(
+struct S {
+  x: u32,
+}
+
+impl S {
+  fn add_x(self, y: u32) -> u32 {
+    self.x + y
+  }
+
+  fn static_add_one(y: u32) -> u32 {
+    y + 1
+  }
+}
+
+fn apply(f: fn(u32) -> u32, y: u32) -> u32 {
+  f(y)
+}
+
+const S_VAL = S { x: 2 };
+const_assert!(apply(S_VAL.add_x, 5) == 7);
+const_assert!(apply(S_VAL.static_add_one, 5) == 6);
+)",
+      TypecheckSucceeds(
+          AllOf(HasNodeWithType("apply(S_VAL.add_x, 5)", "uN[32]"),
+                HasNodeWithType("apply(S_VAL.static_add_one, 5)", "uN[32]"))));
+}
+
+TEST(TypecheckV2FunctionTest,
+     FunctionalParamReturningUnitWithImplicitLambdaReturn) {
+  EXPECT_THAT(
+      R"(
+fn apply(f: fn(u32), x: u32) {
+  f(x)
+}
+
+fn main() {
+  apply(|i| (), 5)
+}
+)",
+      TypecheckSucceeds(HasNodeWithType("main", "() -> ()")));
 }
 
 TEST(TypecheckV2FunctionTest,

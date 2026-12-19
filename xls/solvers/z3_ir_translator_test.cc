@@ -477,6 +477,71 @@ fn f(x: bits[8], v: bits[16]) -> bits[1] {
   EXPECT_THAT(proven, IsProvenTrue());
 }
 
+TEST_F(Z3IrTranslatorTest, BitSliceUpdateZeroWidthOperands) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue x = fb.Param("x", package->GetBitsType(8));
+  BValue v = fb.Param("v", package->GetBitsType(4));
+  BValue z = fb.Param("z", package->GetBitsType(0));
+  // All operands zero-width.
+  BValue all_zero_width_eq = fb.Eq(fb.BitSliceUpdate(z, z, z), z);
+  // A zero-width update value leaves `x` unchanged.
+  BValue empty_update_eq =
+      fb.Eq(fb.BitSliceUpdate(x, fb.Literal(UBits(2, 4)), z), x);
+  // A zero-width start index is 0.
+  BValue empty_start_eq =
+      fb.Eq(fb.BitSliceUpdate(x, z, v), fb.Concat({fb.BitSlice(x, 4, 4), v}));
+  fb.And({all_zero_width_eq, empty_update_eq, empty_start_eq});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  EXPECT_THAT(TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
+                       absl::InfiniteDuration()),
+              IsOkAndHolds(IsProvenTrue()));
+}
+
+TEST_F(Z3IrTranslatorTest, BitSliceZeroWidthOperand) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue z = fb.Param("z", package->GetBitsType(0));
+  fb.Eq(fb.BitSlice(z, /*start=*/0, /*width=*/0), z);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  EXPECT_THAT(TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
+                       absl::InfiniteDuration()),
+              IsOkAndHolds(IsProvenTrue()));
+}
+
+TEST_F(Z3IrTranslatorTest, ShiftZeroWidthAmount) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue x = fb.Param("x", package->GetBitsType(4));
+  BValue z = fb.Param("z", package->GetBitsType(0));
+  fb.And({fb.Eq(fb.Shll(x, z), x), fb.Eq(fb.Shrl(x, z), x),
+          fb.Eq(fb.Shra(x, z), x)});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  EXPECT_THAT(TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
+                       absl::InfiniteDuration()),
+              IsOkAndHolds(IsProvenTrue()));
+}
+
+TEST_F(Z3IrTranslatorTest, OneHotSelZeroWidthLeaf) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue sel = fb.Param("sel", package->GetBitsType(1));
+  BValue x = fb.Param("x", package->GetBitsType(4));
+  BValue z = fb.Literal(UBits(0, 0));
+  BValue arr = fb.Array({z, z}, package->GetBitsType(0));
+  BValue tup = fb.Tuple({z, x});
+  BValue zero_tup = fb.Tuple({z, fb.Literal(UBits(0, 4))});
+  BValue ohs_scalar = fb.OneHotSelect(sel, {z});
+  BValue ohs_array = fb.OneHotSelect(sel, {arr});
+  BValue ohs_tuple = fb.OneHotSelect(sel, {tup});
+  fb.And({fb.Eq(ohs_scalar, z), fb.Eq(ohs_array, arr),
+          fb.Eq(ohs_tuple, fb.Select(sel, {zero_tup, tup}))});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  EXPECT_THAT(TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
+                       absl::InfiniteDuration()),
+              IsOkAndHolds(IsProvenTrue()));
+}
+
 TEST_F(Z3IrTranslatorTest, ValueUgtSelf) {
   const std::string program = R"(
 fn f(p: bits[4]) -> bits[1] {
@@ -568,6 +633,22 @@ fn f(p: bits[4]) -> bits[1] {
       TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
                absl::InfiniteDuration()));
   EXPECT_THAT(proven_nez, IsProvenFalse());
+}
+
+TEST_F(Z3IrTranslatorTest, ReduceZeroWidthOperand) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue x = fb.Param("x", package->GetBitsType(0));
+  BValue lit1 = fb.Literal(UBits(1, 1));
+  BValue lit0 = fb.Literal(UBits(0, 1));
+  fb.And({fb.Eq(fb.AndReduce(x), lit1), fb.Eq(fb.OrReduce(x), lit0),
+          fb.Eq(fb.XorReduce(x), lit0)});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ProverResult proven,
+      TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
+               absl::InfiniteDuration()));
+  EXPECT_THAT(proven, IsProvenTrue());
 }
 
 TEST_F(Z3IrTranslatorTest, MaskAndReverse) {
@@ -1312,6 +1393,30 @@ fn f() -> bits[32] {
         StatusIs(absl::StatusCode::kInvalidArgument,
                  HasSubstr("predicate ne zero vs non-bit-vector Z3 value")));
   }
+}
+
+TEST_F(Z3IrTranslatorTest, ZeroBitArrayIndexUpdateAndSlice) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue arr =
+      fb.Param("arr", package->GetArrayType(3, package->GetBitsType(8)));
+  BValue i = fb.Param("i", package->GetBitsType(0));
+  BValue v = fb.Param("v", package->GetBitsType(8));
+  BValue idx_zero = fb.Literal(UBits(0, 2));
+  BValue elem_from_bits0 = fb.ArrayIndex(arr, {i});
+  BValue elem_from_zero = fb.ArrayIndex(arr, {idx_zero});
+  BValue upd0 = fb.ArrayUpdate(arr, v, {i});
+  BValue upd_elem0 = fb.ArrayIndex(upd0, {idx_zero});
+  BValue sl = fb.ArraySlice(arr, i, /*width=*/2);
+  BValue sl_elem0 = fb.ArrayIndex(sl, {idx_zero});
+  fb.And({fb.Eq(elem_from_bits0, elem_from_zero), fb.Eq(upd_elem0, v),
+          fb.Eq(sl_elem0, elem_from_zero)});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ProverResult proven,
+      TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
+               absl::InfiniteDuration()));
+  EXPECT_THAT(proven, IsProvenTrue());
 }
 
 TEST_F(Z3IrTranslatorTest, TokensNotEqualToEmptyTuples) {
@@ -2089,6 +2194,22 @@ fn f(idx: bits[1]) -> bits[4] {
   EXPECT_THAT(proven_nez, IsProvenTrue());
 }
 
+TEST_F(Z3IrTranslatorTest, MulZeroWidthResult) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue a = fb.Param("a", package->GetBitsType(4));
+  BValue b = fb.Param("b", package->GetBitsType(4));
+  BValue um = fb.UMul(a, b, /*result_width=*/0);
+  BValue sm = fb.SMul(a, b, /*result_width=*/0);
+  fb.Eq(um, sm);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ProverResult proven,
+      TryProve(f, f->return_value(), Predicate::NotEqualToZero(),
+               absl::InfiniteDuration()));
+  EXPECT_THAT(proven, IsProvenTrue());
+}
+
 TEST_F(Z3IrTranslatorTest, HandlesUMul) {
   const std::string tmpl = R"(
 package p
@@ -2504,6 +2625,21 @@ TEST_F(Z3IrTranslatorTest, HandlesComplexAggregateEqAndNe) {
   XLS_ASSERT_OK_AND_ASSIGN(
       ProverResult proven,
       TryProve(f, should_be_false.node(), Predicate::EqualToZero(),
+               absl::InfiniteDuration()));
+  EXPECT_THAT(proven, IsProvenTrue());
+}
+
+TEST_F(Z3IrTranslatorTest, HandlesEmptyPrioritySelect) {
+  std::unique_ptr<Package> package = CreatePackage();
+  FunctionBuilder fb(TestName(), package.get());
+  BValue sel = fb.Param("sel", package->GetBitsType(0));
+  BValue def = fb.Param("def", package->GetBitsType(8));
+  BValue psel = fb.PrioritySelect(sel, /*cases=*/{}, def);
+  BValue is_eq = fb.Eq(psel, def);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(is_eq));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      ProverResult proven,
+      TryProve(f, is_eq.node(), Predicate::NotEqualToZero(),
                absl::InfiniteDuration()));
   EXPECT_THAT(proven, IsProvenTrue());
 }
@@ -3175,10 +3311,6 @@ TEST(IrFuzzTest, CheckWithResultCheck) {
 FUZZ_TEST(IrFuzzTest, Z3TranslationTest)
     .WithDomains(WithResultCheck(
         PackageDomainBuilder()
-            .NoDefineFunction()
-            .NoInvoke()
-            .NoClz()
-            .NoCtz()
             .WithParamBits(20)
             .WithoutOperations(
                 {// We might try to look at the tuple elements which means that

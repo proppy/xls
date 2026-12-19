@@ -1376,5 +1376,63 @@ FUZZ_TEST(BitCountQueryEngineFuzzTest, TernaryConsistencyTest)
     .WithDomains(PackageWithArgsDomainBuilder(/*arg_set_count=*/10)
                      .WithOnlyBitsOperations()
                      .Build());
+
+TEST_F(BitCountQueryEngineTest, ZeroBitAddAndSubDoNotCrash) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(0));
+  BValue y = fb.Param("y", p->GetBitsType(0));
+  BValue sum = fb.Add(x, y);
+  BValue diff = fb.Subtract(x, y);
+  fb.Tuple({sum, diff});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  BitCountQueryEngine qe;
+  XLS_ASSERT_OK(qe.Populate(f).status());
+  EXPECT_THAT(qe.KnownLeadingSignBits(sum.node()), Optional(0));
+  EXPECT_THAT(qe.KnownLeadingSignBits(diff.node()), Optional(0));
+}
+
+TEST_F(BitCountQueryEngineTest, ZeroBitGetTernary) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(0));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  BitCountQueryEngine qe;
+  XLS_ASSERT_OK(qe.Populate(f).status());
+  std::optional<SharedTernaryTree> ternary = qe.GetTernary(x.node());
+  ASSERT_TRUE(ternary.has_value());
+  EXPECT_EQ(ternary->Get({}), TernaryVector{});
+}
+
+TEST_F(BitCountQueryEngineTest, MergeWithGivenUpgradesLeadingSignBits) {
+  class TestBitCountQueryEngine : public BitCountQueryEngine {
+   public:
+    using BitCountQueryEngine::MergeWithGiven;
+  };
+  TestBitCountQueryEngine qe;
+
+  internal::LeadingBits zeros = internal::LeadingBits::KnownZeros(2);
+  XLS_ASSERT_OK(qe.MergeWithGiven(zeros, internal::LeadingBits::SignValues(4)));
+  EXPECT_EQ(zeros.leading_zeros(), 4);
+  EXPECT_EQ(zeros.leading_signs(), 4);
+
+  internal::LeadingBits more_zeros = internal::LeadingBits::KnownZeros(4);
+  XLS_ASSERT_OK(
+      qe.MergeWithGiven(more_zeros, internal::LeadingBits::SignValues(2)));
+  EXPECT_EQ(more_zeros.leading_zeros(), 4);
+  EXPECT_EQ(more_zeros.leading_signs(), 4);
+
+  internal::LeadingBits signs = internal::LeadingBits::SignValues(4);
+  XLS_ASSERT_OK(qe.MergeWithGiven(signs, internal::LeadingBits::KnownOnes(2)));
+  EXPECT_EQ(signs.leading_ones(), 4);
+  EXPECT_EQ(signs.leading_signs(), 4);
+
+  internal::LeadingBits zero_size = internal::LeadingBits::ZeroSize();
+  XLS_ASSERT_OK(
+      qe.MergeWithGiven(zero_size, internal::LeadingBits::ZeroSize()));
+  EXPECT_EQ(zero_size.leading_signs(), 0);
+}
 }  // namespace
 }  // namespace xls

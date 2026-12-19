@@ -31,6 +31,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/casts.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -47,11 +48,16 @@
 #include "xls/dslx/run_routines/run_comparator.h"
 #include "xls/dslx/run_routines/run_routines.h"
 #include "xls/dslx/type_system/typecheck_test_utils.h"
+#include "xls/dslx/virtualizable_file_system.h"
+#include "xls/interpreter/function_interpreter.h"
+#include "xls/ir/bits.h"
 #include "xls/ir/channel.h"
+#include "xls/ir/events.h"
 #include "xls/ir/function.h"
 #include "xls/ir/ir_matcher.h"
 #include "xls/ir/package.h"
 #include "xls/ir/proc.h"
+#include "xls/ir/value.h"
 
 namespace xls::dslx {
 namespace {
@@ -834,6 +840,53 @@ fn f(x: u32, y: u32) -> u8 {
   ExpectIr(converted);
 }
 
+// Channel scope selects which visitor collects callees, even for functions.
+class WidthSliceIrConverterTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(WidthSliceIrConverterTest, ImportedWidthSliceStartWithLocalConst) {
+  // Folding K can leave the second slice as the only call to offset in IR.
+  constexpr std::string_view kSample = R"(
+fn offset(n: u32) -> u32 { n + 1 }
+
+pub fn mix(x: u16) -> u4 {
+    const K = offset(1);
+    x[K+:u4] ^ x[offset(5)+:u4]
+}
+)";
+  constexpr std::string_view kEntry = R"(
+import sample;
+pub fn run(x: u16) -> u4 { sample::mix(x) }
+)";
+  ImportData import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK(ParseAndTypecheck(kSample, "sample.x", "sample", &import_data));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      TypecheckedModule tm,
+      ParseAndTypecheck(kEntry, "entry.x", "entry", &import_data));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      PackageConversionData converted,
+      ConvertModuleToPackage(
+          tm.module, &import_data,
+          ConvertOptions{.lower_to_proc_scoped_channels = GetParam()}));
+  XLS_ASSERT_OK_AND_ASSIGN(xls::Function * run,
+                           converted.package->GetFunction("__entry__run"));
+
+  // Exercise every pair of four-bit values in bits 2 through 9.
+  for (int pair = 0; pair < 256; ++pair) {
+    const int x = pair << 2;
+    XLS_ASSERT_OK_AND_ASSIGN(
+        Value result,
+        DropInterpreterEvents(InterpretFunction(run, {Value(UBits(x, 16))})));
+    EXPECT_EQ(result, Value(UBits(((x >> 2) ^ (x >> 6)) & 0xf, 4))) << x;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(ChannelScope, WidthSliceIrConverterTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "ProcScopedChannels"
+                                             : "GlobalChannels";
+                         });
+
 TEST_F(IrConverterTest, SingleElementBitsArrayParam) {
   constexpr std::string_view program =
       R"(
@@ -918,9 +971,7 @@ fn test() -> Foo<u32:6, u32:5> {
 
 // This is an example where we use an externally-defined parametric function
 // into module scope and invoke it at module scope.
-// TODO: https://github.com/google/xls/issues/2876 - TIv2 does not yet
-// support "use" syntax.
-TEST_F(IrConverterTest, DISABLED_UseOfClog2InModuleScopedConstantDefinition) {
+TEST_F(IrConverterTest, UseOfClog2InModuleScopedConstantDefinition) {
   constexpr std::string_view program = R"(#![feature(use_syntax)]
 use std::clog2;
 
@@ -933,6 +984,30 @@ fn main() -> u32 {
 
   XLS_ASSERT_OK_AND_ASSIGN(std::string converted,
                            ConvertModuleForTest(program));
+  ExpectIr(converted);
+}
+
+TEST_F(IrConverterTest, UseOfModuleWithSameNamedConstant) {
+  absl::flat_hash_map<std::filesystem::path, std::string> files = {
+      {std::filesystem::path("/foo.x"), R"(
+const foo = u32:7;
+pub const X = u32:3;
+)"},
+  };
+  auto vfs = std::make_unique<FakeFilesystem>(
+      files, /*cwd=*/std::filesystem::path("/"));
+  ImportData import_data = CreateImportDataForTest(std::move(vfs));
+  constexpr std::string_view program = R"(#![feature(use_syntax)]
+use foo;
+
+fn main() -> u32 {
+    foo::X
+}
+)";
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string converted,
+      ConvertOneFunctionForTest(program, "main", import_data));
   ExpectIr(converted);
 }
 
@@ -4335,9 +4410,7 @@ proc Generator {
                          "config arguments: 'val: u32', 'val2: u32'")));
 }
 
-// TODO: https://github.com/google/xls/issues/2876 - TIv2 does not yet
-// support "use" syntax.
-TEST_F(IrConverterTest, DISABLED_UseTreeEntryCallInParametric) {
+TEST_F(IrConverterTest, UseTreeEntryCallInParametric) {
   constexpr std::string_view program = R"(
   #![feature(use_syntax)]
   use std::is_pow2;
@@ -9071,6 +9144,558 @@ impl Top {
                                  "forward it.")));
 }
 
+// `Mid` names the channel between its two children, and `Mid` itself is
+// spawned by `Top`.
+TEST_F(IrConverterTest, ProcDefSetNameOnBindBetweenChildren) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Mid {}
+impl Mid {
+  fn new() -> Self {
+    let a = Loopback::new();
+    let b = Loopback::new();
+    b.input.set_name("mid");
+    a.output.bind(b.input);
+    b.output.bind(a.input);
+    a.spawn();
+    b.spawn();
+    Mid {}
+  }
+}
+proc Top {}
+impl Top {
+  fn new() -> Self {
+    Mid::new().spawn();
+    Top {}
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _mid("));
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Loopback_next_"
+                            "inst(_output, _mid, "));
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Loopback_next_"
+                            "inst_1(_mid, _output, "));
+  // The channel stays inside `Mid`, so `Top` passes it no channels.
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Mid_next_inst("
+                            "proc=__test_module__Mid_next)"));
+}
+
+// `Child` names the channel between two of its own members.
+TEST_F(IrConverterTest, ProcDefSetNameOnBindBetweenOwnMembers) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir,
+                           ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Child { snk: Sink<u32>, input: Source<u32> }
+impl Child {
+  fn new() -> Self {
+    let c = Child {};
+    c.snk.bind(c.input);
+    c.input.set_name("internal");
+    c
+  }
+}
+proc Top {}
+impl Top {
+  fn new() -> Self {
+    Child::new().spawn();
+    Top {}
+  }
+}
+)"));
+  EXPECT_THAT(ir, HasSubstr("chan _internal("));
+  // The channel stays inside `Child`, so `Top` passes it no channels.
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Child_next_inst("
+                            "proc=__test_module__Child_next)"));
+}
+
+// Verify that naming a bound channel with `set_name` produces the same IR as
+// an explicit `chan` with that name.
+TEST_F(IrConverterTest, ProcDefSetNameMatchesExplicitChannelDecl) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string io_ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { to_child: Sink<u32>, from_child: Source<u32> }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    let c = Loopback::new();
+    top.to_child.bind(c.input);
+    top.to_child.set_name("x");
+    c.output.bind(top.from_child);
+    c.spawn();
+    top
+  }
+}
+)")));
+  XLS_ASSERT_OK_AND_ASSIGN(std::string explicit_ir, ConvertModuleForTest(R"(
+proc Loopback { input: chan<u32> in, output: chan<u32> out }
+impl Loopback {
+  fn new(input: chan<u32> in, output: chan<u32> out) -> Self {
+    Loopback { input, output }
+  }
+}
+proc Top { to_child: chan<u32> out, from_child: chan<u32> in }
+impl Top {
+  fn new() -> Self {
+    let (to_child_out, to_child_in) = chan<u32>("x");
+    let (from_child_out, from_child_in) = chan<u32>("from_child");
+    Loopback::new(to_child_in, from_child_out).spawn();
+    Top { to_child: to_child_out, from_child: from_child_in }
+  }
+}
+)"));
+  EXPECT_EQ(io_ir, explicit_ir);
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameAlreadyUsedIsError) {
+  EXPECT_THAT(
+      ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top {}
+impl Top {
+  fn new() -> Self {
+    let a = Loopback::new();
+    let b = Loopback::new();
+    a.output.bind(b.input);
+    a.output.set_name("x");
+    b.output.bind(a.input);
+    b.output.set_name("x");
+    a.spawn();
+    b.spawn();
+    Top {}
+  }
+}
+)")),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("test_module.x:13:22-13:27 Channel name `x` is "
+                         "already used in proc `Top`.")));
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameNotBlockedByUnnamedBind) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top {}
+impl Top {
+  fn new() -> Self {
+    let a = Loopback::new();
+    let b = Loopback::new();
+    b.output.bind(a.input);
+    a.output.bind(b.input);
+    a.output.set_name("output");
+    a.spawn();
+    b.spawn();
+    Top {}
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _output("));
+  EXPECT_THAT(ir, HasSubstr("chan _output__1("));
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Loopback_next_"
+                            "inst(_output__1, _output, "));
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Loopback_next_"
+                            "inst_1(_output, _output__1, "));
+}
+
+TEST_F(IrConverterTest,
+       ProcDefSetNameCollidesWithLaterExplicitChannelDeclIsError) {
+  EXPECT_THAT(
+      ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc ExplicitChild { input: chan<u32> in, output: chan<u32> out }
+impl ExplicitChild {
+  fn new(input: chan<u32> in, output: chan<u32> out) -> Self {
+    ExplicitChild { input, output }
+  }
+}
+proc Top {}
+impl Top {
+  fn new() -> Self {
+    let a = Loopback::new();
+    let b = Loopback::new();
+    a.output.bind(b.input);
+    a.output.set_name("mid");
+    b.output.bind(a.input);
+    a.spawn();
+    b.spawn();
+    let (ch_out, ch_in) = chan<u32>("mid");
+    ExplicitChild::new(ch_in, ch_out).spawn();
+    Top {}
+  }
+}
+)")),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Channel name `mid` is already used in proc `Top`.")));
+}
+
+// A child proc that takes a channel array.
+constexpr std::string_view kChannelArraySinkProc = R"(
+proc ArraySink { ins: chan<u32>[2] in }
+impl ArraySink {
+  fn new(ins: chan<u32>[2] in) -> Self { ArraySink { ins } }
+}
+)";
+
+// The unnamed element of a partly named array is named after its member and
+// index, and a later `chan` named after the member gets a unique name.
+TEST_F(IrConverterTest, ProcDefSetNameOnOneArrayElementKeepsMemberNameUnique) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir,
+                           ConvertModuleForTest(absl::StrCat(
+                               kIoLoopbackProc, kChannelArraySinkProc, R"(
+proc Top { feeds: Sink<u32>[2], backs: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      let c = Loopback::new();
+      top.feeds[i].bind(c.input);
+      c.output.bind(top.backs[i]);
+      c.spawn();
+    }(());
+    top.feeds[0].set_name("y");
+    let (_feeds_out, feeds_in) = chan<u32>[2]("feeds");
+    ArraySink::new(feeds_in).spawn();
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _y("));
+  EXPECT_THAT(ir, HasSubstr("chan _feeds__1("));
+  EXPECT_THAT(ir, HasSubstr("chan _backs__0("));
+  EXPECT_THAT(ir, HasSubstr("chan _backs__1("));
+}
+
+// A name shared by the elements of an array can't also name a non-array
+// channel.
+TEST_F(IrConverterTest, ProcDefSetNameSharedByArrayElementsAlreadyUsedIsError) {
+  EXPECT_THAT(ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { feeds: Sink<u32>[2], backs: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      let c = Loopback::new();
+      top.feeds[i].bind(c.input);
+      top.feeds[i].set_name("feed");
+      c.output.bind(top.backs[i]);
+      c.spawn();
+    }(());
+    let a = Loopback::new();
+    let b = Loopback::new();
+    a.output.bind(b.input);
+    a.output.set_name("feed");
+    b.output.bind(a.input);
+    a.spawn();
+    b.spawn();
+    top
+  }
+}
+)")),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Channel name `feed` is already used in proc "
+                                 "`Top`.")));
+}
+
+// `Top` names the child's end of a bind to an element of its own array, so the
+// channel takes that name rather than the element's.
+TEST_F(IrConverterTest, ProcDefSetNameOnChildEndOfBindToArrayElement) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { to_child: Sink<u32>[2], from_child: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    let a = Loopback::new();
+    let b = Loopback::new();
+    top.to_child[0].bind(a.input);
+    top.to_child[1].bind(b.input);
+    a.output.bind(top.from_child[0]);
+    b.output.bind(top.from_child[1]);
+    a.input.set_name("x");
+    a.spawn();
+    b.spawn();
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _x("));
+  EXPECT_THAT(ir, Not(HasSubstr("chan _to_child__0(")));
+  EXPECT_THAT(ir, HasSubstr("chan _to_child__1("));
+}
+
+// Elements that share a name get their index as a suffix.
+TEST_F(IrConverterTest, ProcDefSetNameSharedBySomeArrayElements) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { feeds: Sink<u32>[3], backs: Source<u32>[3] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:3 {
+      let c = Loopback::new();
+      top.feeds[i].bind(c.input);
+      c.output.bind(top.backs[i]);
+      c.spawn();
+    }(());
+    top.feeds[0].set_name("x");
+    top.feeds[2].set_name("x");
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _x__0("));
+  EXPECT_THAT(ir, HasSubstr("chan _feeds__1("));
+  EXPECT_THAT(ir, HasSubstr("chan _x__2("));
+}
+
+// A `let` alias of an element names the element.
+TEST_F(IrConverterTest, ProcDefSetNameOnArrayElementThroughAlias) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { feeds: Sink<u32>[2], backs: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      let c = Loopback::new();
+      let e = top.feeds[i];
+      e.bind(c.input);
+      c.output.bind(top.backs[i]);
+      e.set_name("feed");
+      c.spawn();
+    }(());
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _feed__0("));
+  EXPECT_THAT(ir, HasSubstr("chan _feed__1("));
+}
+
+// A child's non-array end and the array element it binds to are both named, so
+// the element's index is still added.
+TEST_F(IrConverterTest, ProcDefSetNameOnBothEndsOfArrayElementBind) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { feeds: Sink<u32>[2], backs: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      let c = Loopback::new();
+      top.feeds[i].bind(c.input);
+      c.output.bind(top.backs[i]);
+      c.output.set_name("back");
+      top.backs[i].set_name("back");
+      c.spawn();
+    }(());
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _back__0("));
+  EXPECT_THAT(ir, HasSubstr("chan _back__1("));
+}
+
+// When index 0 names both array ends (`out_end` unshared in `feeds`, `in_end`
+// shared with index 1 in `backs`), `FindElementChannelName` prefers the shared
+// `in_end`.
+TEST_F(IrConverterTest, ProcDefSetNamePrefersSharedArrayEndOverUnsharedEnd) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir,
+                           ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Top { feeds: Sink<u32>[2], backs: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    top.feeds[0].bind(top.backs[0]);
+    top.feeds[1].bind(top.backs[1]);
+    top.feeds[0].set_name("back");
+    top.backs[0].set_name("back");
+    top.backs[1].set_name("back");
+    top
+  }
+}
+)"));
+  EXPECT_THAT(ir, HasSubstr("chan _back__0("));
+  EXPECT_THAT(ir, HasSubstr("chan _back__1("));
+}
+
+// A shared array `set_name` reserves its suffixed element names (`_feed__0`),
+// so a colliding explicit `chan` reports a duplicate-name error.
+TEST_F(IrConverterTest, ProcDefSetNameSharedArrayReservesSuffixedElementNames) {
+  EXPECT_THAT(
+      ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc ExplicitChild { input: chan<u32> in, output: chan<u32> out }
+impl ExplicitChild {
+  fn new(input: chan<u32> in, output: chan<u32> out) -> Self {
+    ExplicitChild { input, output }
+  }
+}
+proc Top { feeds: Sink<u32>[2], backs: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      let c = Loopback::new();
+      top.feeds[i].bind(c.input);
+      top.feeds[i].set_name("feed");
+      c.output.bind(top.backs[i]);
+      c.spawn();
+    }(());
+    let (ch_out, ch_in) = chan<u32>("feed__0");
+    ExplicitChild::new(ch_in, ch_out).spawn();
+    top
+  }
+}
+)")),
+      StatusIs(
+          absl::StatusCode::kInternal,
+          HasSubstr("Channel name `feed__0` is already used in proc `Top`.")));
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameOnTwoArraysAlreadyUsedIsError) {
+  EXPECT_THAT(ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { feeds: Sink<u32>[2], backs: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      let c = Loopback::new();
+      top.feeds[i].bind(c.input);
+      top.feeds[i].set_name("x");
+      c.output.bind(top.backs[i]);
+      top.backs[i].set_name("x");
+      c.spawn();
+    }(());
+    top
+  }
+}
+)")),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("is already used in proc `Top`.")));
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameOnForwardedOwnPort) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { input: Source<u32>, output: Sink<u32> }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    let c = Loopback::new();
+    top.input.forward(c.input);
+    c.output.forward(top.output);
+    top.input.set_name("x");
+    c.spawn();
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("proc __test_module__Top_next<_x: bits[32] in, "
+                            "_output: bits[32] out>"));
+  EXPECT_THAT(ir, HasSubstr("chan_interface _x("));
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Loopback_next_"
+                            "inst(_x, _output, "));
+}
+
+// A `#[test]` proc may spawn a proc that names its own ports.
+TEST_F(IrConverterTest, ProcDefSetNameOnPortOfProcSpawnedByTestProc) {
+  auto import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir,
+      ConvertOneFunctionForTest(R"(
+#![feature(io_objects)]
+proc Child { input: Source<u32>, output: Sink<u32> }
+impl Child {
+  fn new() -> Self {
+    let c = Child {};
+    c.input.set_name("child_in");
+    c
+  }
+}
+
+#[test]
+proc TestChild {
+  terminator: chan<bool> out,
+  to_c: Sink<u32>,
+  from_c: Source<u32>
+}
+impl TestChild {
+  fn new(terminator: chan<bool> out) -> Self {
+    let t = TestChild { terminator };
+    let c = Child::new();
+    t.to_c.bind(c.input);
+    c.output.bind(t.from_c);
+    c.spawn();
+    t
+  }
+}
+)",
+                                "TestChild", import_data,
+                                ConvertOptions{
+                                    .emit_positions = false,
+                                    .convert_tests = true,
+                                    .lower_to_proc_scoped_channels = true,
+                                }));
+  EXPECT_THAT(ir, HasSubstr("chan_interface _child_in("));
+  EXPECT_THAT(ir, HasSubstr("chan _to_c("));
+}
+
+// A `#[cfg(test)]` proc may spawn a proc that names its own ports.
+TEST_F(IrConverterTest, ProcDefSetNameOnPortOfProcSpawnedByCfgTestProc) {
+  auto import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir,
+      ConvertOneFunctionForTest(R"(
+#![feature(io_objects)]
+proc Child { input: Source<u32>, output: Sink<u32> }
+impl Child {
+  fn new() -> Self {
+    let c = Child {};
+    c.input.set_name("child_in");
+    c
+  }
+}
+
+#[cfg(test)]
+proc TestChild {
+  terminator: chan<bool> out,
+  to_c: Sink<u32>,
+  from_c: Source<u32>
+}
+impl TestChild {
+  fn new(terminator: chan<bool> out) -> Self {
+    let t = TestChild { terminator };
+    let c = Child::new();
+    t.to_c.bind(c.input);
+    c.output.bind(t.from_c);
+    c.spawn();
+    t
+  }
+}
+)",
+                                "TestChild", import_data,
+                                ConvertOptions{
+                                    .emit_positions = false,
+                                    .convert_tests = true,
+                                    .lower_to_proc_scoped_channels = true,
+                                }));
+  EXPECT_THAT(ir, HasSubstr("chan_interface _child_in("));
+  EXPECT_THAT(ir, HasSubstr("chan _to_c("));
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameOnPortAlreadyUsedIsError) {
+  EXPECT_THAT(ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Top { a: Source<u32>, b: Source<u32> }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    top.a.set_name("x");
+    top.b.set_name("x");
+    top
+  }
+}
+)"),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Channel name `x` is already used in proc "
+                                 "`Top`.")));
+}
+
 // A child proc with a 2-element io object array of each direction.
 constexpr std::string_view kIoLoopbackArrayProc = R"(#![feature(io_objects)]
 proc LoopbackArray { ins: Source<u32>[2], outs: Sink<u32>[2] }
@@ -9078,6 +9703,367 @@ impl LoopbackArray {
   fn new() -> Self { LoopbackArray {} }
 }
 )";
+
+// Naming every element of a port array the same is like naming the member.
+TEST_F(IrConverterTest, ProcDefSetNameOnPortArrayElementsMatchesMemberName) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string named_ir,
+                           ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Top { ins: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      top.ins[i].set_name("x");
+    }(());
+    top
+  }
+}
+)"));
+  XLS_ASSERT_OK_AND_ASSIGN(std::string member_ir,
+                           ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Top { x: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    top
+  }
+}
+)"));
+  EXPECT_EQ(named_ir, member_ir);
+}
+
+// The unnamed elements of a partly named port array keep their default names.
+TEST_F(IrConverterTest, ProcDefSetNameOnOne2DPortArrayElement) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir,
+                           ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Top { ins: Source<u32>[2][2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    top.ins[0][1].set_name("x");
+    top
+  }
+}
+)"));
+  EXPECT_THAT(ir, HasSubstr("proc __test_module__Top_next<_ins__0_0: bits[32] "
+                            "in, _ins__1_0: bits[32] in, _x: bits[32] in, "
+                            "_ins__1_1: bits[32] in>"));
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameOnSinkPortArrayForwardedFromChild) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir, ConvertModuleForTest(absl::StrCat(
+                                               kIoLoopbackArrayProc, R"(
+proc Top { ins: Source<u32>[2], outs: Sink<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    let c = LoopbackArray::new();
+    const for (i, _) in u32:0..u32:2 {
+      top.ins[i].forward(c.ins[i]);
+      c.outs[i].forward(top.outs[i]);
+      top.outs[i].set_name("data_out");
+    }(());
+    c.spawn();
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("proc __test_module__Top_next<_ins__0: bits[32] "
+                            "in, _ins__1: bits[32] in, _data_out__0: bits[32] "
+                            "out, _data_out__1: bits[32] out>"));
+  EXPECT_THAT(ir,
+              HasSubstr("proc_instantiation __test_module__LoopbackArray_next_"
+                        "inst(_ins__0, _ins__1, _data_out__0, _data_out__1, "));
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameOnTwoPortArraysAlreadyUsedIsError) {
+  EXPECT_THAT(ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Top { a: Source<u32>[2], b: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      top.a[i].set_name("x");
+      top.b[i].set_name("x");
+    }(());
+    top
+  }
+}
+)"),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Channel name `x` is already used in proc "
+                                 "`Top`.")));
+}
+
+TEST_F(IrConverterTest,
+       ProcDefSetNameOnPortAndPortArrayElementAlreadyUsedIsError) {
+  EXPECT_THAT(ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Top { a: Source<u32>, b: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    top.a.set_name("x");
+    top.b[1].set_name("x");
+    top
+  }
+}
+)"),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Channel name `x` is already used in proc "
+                                 "`Top`.")));
+}
+
+// A test proc may spawn a proc that names its own port array.
+TEST_F(IrConverterTest, ProcDefSetNameOnPortArrayOfProcSpawnedByTestProc) {
+  auto import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string ir,
+      ConvertOneFunctionForTest(R"(
+#![feature(io_objects)]
+proc Child { ins: Source<u32>[2] }
+impl Child {
+  fn new() -> Self {
+    let c = Child {};
+    const for (i, _) in u32:0..u32:2 {
+      c.ins[i].set_name("child_in");
+    }(());
+    c
+  }
+}
+
+#[test]
+proc TestChild {
+  terminator: chan<bool> out,
+  to_c: Sink<u32>[2],
+}
+impl TestChild {
+  fn new(terminator: chan<bool> out) -> Self {
+    let t = TestChild { terminator };
+    let c = Child::new();
+    const for (i, _) in u32:0..u32:2 {
+      t.to_c[i].bind(c.ins[i]);
+    }(());
+    c.spawn();
+    t
+  }
+}
+)",
+                                "TestChild", import_data,
+                                ConvertOptions{
+                                    .emit_positions = false,
+                                    .convert_tests = true,
+                                    .lower_to_proc_scoped_channels = true,
+                                }));
+  EXPECT_THAT(ir, HasSubstr("chan_interface _child_in__0("));
+  EXPECT_THAT(ir, HasSubstr("chan_interface _child_in__1("));
+  EXPECT_THAT(ir, HasSubstr("chan _to_c__0("));
+}
+
+// The top proc names its 2D port array and passes the named ports to `Mid`.
+// The procs below keep their default port names.
+TEST_F(IrConverterTest, ProcDefSetNameOnPortArrayForwardedTwoLevels) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir,
+                           ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Leaf { ins: Source<u32>[2][2] }
+impl Leaf { fn new() -> Self { Leaf {} } }
+proc Mid { ins: Source<u32>[2][2] }
+impl Mid {
+  fn new() -> Self {
+    let m = Mid {};
+    let l = Leaf::new();
+    const for (i, _) in u32:0..u32:2 {
+      const for (j, _) in u32:0..u32:2 {
+        m.ins[i][j].forward(l.ins[i][j]);
+      }(());
+    }(());
+    l.spawn();
+    m
+  }
+}
+proc Top { ins: Source<u32>[2][2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    let m = Mid::new();
+    const for (i, _) in u32:0..u32:2 {
+      const for (j, _) in u32:0..u32:2 {
+        top.ins[i][j].forward(m.ins[i][j]);
+        top.ins[i][j].set_name("data_in");
+      }(());
+    }(());
+    m.spawn();
+    top
+  }
+}
+)"));
+  EXPECT_THAT(ir, HasSubstr("proc __test_module__Top_next<_data_in__0_0: "
+                            "bits[32] in, _data_in__1_0: bits[32] in, "
+                            "_data_in__0_1: bits[32] in, _data_in__1_1: "
+                            "bits[32] in>"));
+  EXPECT_THAT(ir, HasSubstr("chan_interface _data_in__1_0("));
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Mid_next_inst("
+                            "_data_in__0_0, _data_in__1_0, _data_in__0_1, "
+                            "_data_in__1_1, proc=__test_module__Mid_next)"));
+  EXPECT_THAT(ir, HasSubstr("proc __test_module__Mid_next<_ins__0_0: bits[32] "
+                            "in, _ins__1_0: bits[32] in, _ins__0_1: bits[32] "
+                            "in, _ins__1_1: bits[32] in>"));
+  EXPECT_THAT(ir, HasSubstr("proc_instantiation __test_module__Leaf_next_inst("
+                            "_ins__0_0, _ins__1_0, _ins__0_1, _ins__1_1, "
+                            "proc=__test_module__Leaf_next)"));
+}
+
+TEST_F(IrConverterTest, ProcDefSetNameOfChildInternallyBoundEndpointIsError) {
+  EXPECT_THAT(ConvertModuleForTest(R"(#![feature(io_objects)]
+proc Child { snk: Sink<u32>, input: Source<u32> }
+impl Child {
+  fn new() -> Self {
+    let c = Child {};
+    c.snk.bind(c.input);
+    c
+  }
+}
+proc Top {}
+impl Top {
+  fn new() -> Self {
+    let c = Child::new();
+    c.input.set_name("x");
+    c.spawn();
+    Top {}
+  }
+}
+)"),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("`Child` binds `input` itself, so `Top` "
+                                 "can't name it.")));
+}
+
+// `Top` names its scalar end of a bind to an element of the child's array.
+TEST_F(IrConverterTest, ProcDefSetNameOnBindToChildArrayElement) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir, ConvertModuleForTest(absl::StrCat(
+                                               kIoLoopbackArrayProc, R"(
+proc Top { x: Sink<u32>, y: Sink<u32>, from_child: Source<u32>[2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    let c = LoopbackArray::new();
+    top.x.bind(c.ins[0]);
+    top.y.bind(c.ins[1]);
+    const for (i, _) in u32:0..2 {
+      c.outs[i].bind(top.from_child[i]);
+    }(());
+    top.x.set_name("n");
+    c.spawn();
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _n("));
+  EXPECT_THAT(ir, HasSubstr("chan _y("));
+}
+
+// `Top` names the elements of child `a`'s array after spawning the children
+// bound to them, so their channels are made before `a` is reached.
+TEST_F(IrConverterTest, ProcDefSetNameOnChildArrayElements) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir, ConvertModuleForTest(absl::StrCat(
+                                               kIoLoopbackArrayProc, R"(
+proc Loopback { input: Source<u32>, output: Sink<u32> }
+impl Loopback { fn new() -> Self { Loopback {} } }
+proc Top {}
+impl Top {
+  fn new() -> Self {
+    let a = LoopbackArray::new();
+    const for (i, _) in u32:0..u32:2 {
+      let b = Loopback::new();
+      a.outs[i].bind(b.input);
+      a.outs[i].set_name("link");
+      b.output.bind(a.ins[i]);
+      b.spawn();
+    }(());
+    a.spawn();
+    Top {}
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _link__0("));
+  EXPECT_THAT(ir, HasSubstr("chan _link__1("));
+}
+
+// Elements of a 2D array that share a name get both indices as a suffix, so
+// naming every element of a 2D array the same is like naming a `chan<T>[N][M]`.
+TEST_F(IrConverterTest,
+       ProcDefSetNameOn2DArrayElementsMatchesExplicitChannelDecl) {
+  XLS_ASSERT_OK_AND_ASSIGN(
+      std::string io_ir, ConvertModuleForTest(absl::StrCat(kIoLoopbackProc, R"(
+proc Top { feeds: Sink<u32>[2][2], backs: Source<u32>[2][2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..u32:2 {
+      const for (j, _) in u32:0..u32:2 {
+        let c = Loopback::new();
+        top.feeds[i][j].bind(c.input);
+        top.feeds[i][j].set_name("feed");
+        c.output.bind(top.backs[i][j]);
+        c.spawn();
+      }(());
+    }(());
+    top
+  }
+}
+)")));
+  XLS_ASSERT_OK_AND_ASSIGN(std::string explicit_ir, ConvertModuleForTest(R"(
+proc Loopback { input: chan<u32> in, output: chan<u32> out }
+impl Loopback {
+  fn new(input: chan<u32> in, output: chan<u32> out) -> Self {
+    Loopback { input, output }
+  }
+}
+proc Top { feeds: chan<u32>[2][2] out, backs: chan<u32>[2][2] in }
+impl Top {
+  fn new() -> Self {
+    let (feeds_out, feeds_in) = chan<u32>[2][2]("feed");
+    let (backs_out, backs_in) = chan<u32>[2][2]("backs");
+    const for (i, _) in u32:0..u32:2 {
+      const for (j, _) in u32:0..u32:2 {
+        Loopback::new(feeds_in[i][j], backs_out[i][j]).spawn();
+      }(());
+    }(());
+    Top { feeds: feeds_out, backs: backs_in }
+  }
+}
+)"));
+  EXPECT_EQ(io_ir, explicit_ir);
+}
+
+// The unnamed elements of a partly named 2D array are named after their member
+// and indices.
+TEST_F(IrConverterTest, ProcDefSetNameOnOne2DArrayElement) {
+  XLS_ASSERT_OK_AND_ASSIGN(std::string ir, ConvertModuleForTest(absl::StrCat(
+                                               kIoLoopbackArrayProc, R"(
+proc Top { to_child: Sink<u32>[2][2], from_child: Source<u32>[2][2] }
+impl Top {
+  fn new() -> Self {
+    let top = Top {};
+    const for (i, _) in u32:0..2 {
+      let c = LoopbackArray::new();
+      const for (j, _) in u32:0..2 {
+        top.to_child[i][j].bind(c.ins[j]);
+        c.outs[j].bind(top.from_child[i][j]);
+      }(());
+      c.spawn();
+    }(());
+    top.to_child[0][1].set_name("x");
+    top
+  }
+}
+)")));
+  EXPECT_THAT(ir, HasSubstr("chan _x("));
+  EXPECT_THAT(ir, Not(HasSubstr("chan _to_child__0_1(")));
+  EXPECT_THAT(ir, HasSubstr("chan _to_child__0_0("));
+  EXPECT_THAT(ir, HasSubstr("chan _to_child__1_0("));
+  EXPECT_THAT(ir, HasSubstr("chan _to_child__1_1("));
+  EXPECT_THAT(ir, HasSubstr("chan _from_child__0_1("));
+}
 
 // `Top` binds each of its array members to an end of one spawned
 // `LoopbackArray`.
@@ -9680,6 +10666,45 @@ fn mapper<IDENT_IN: u32, IDENT_OUT: u32>(input: uN[IDENT_IN]) -> uN[IDENT_OUT] {
 
 fn f() -> u31[2] {
   map([u30:5, u30:6], mapper<u32:30, u32:31>)
+}
+)";
+  XLS_ASSERT_OK_AND_ASSIGN(std::string converted,
+                           ConvertModuleForTest(kProgram));
+  ExpectIr(converted);
+}
+
+TEST_F(IrConverterTest, ChannelConfigValueLowersToTuple) {
+  constexpr std::string_view kProgram = R"(#![feature(io_objects)]
+fn f() -> ChannelConfig {
+  ChannelConfig {
+    fifo_depth: u32:4,
+    bypass: true,
+    register_push_outputs: true,
+    register_pop_outputs: false,
+    strictness: ChannelStrictness::TOTAL_ORDER,
+    flow_control: FlowControl::READY_VALID,
+  }
+}
+)";
+  XLS_ASSERT_OK_AND_ASSIGN(std::string converted,
+                           ConvertOneFunctionForTest(kProgram, "f"));
+  ExpectIr(converted);
+}
+
+TEST_F(IrConverterTest, ChannelConfigNewLowersToTuple) {
+  constexpr std::string_view kProgram = R"(#![feature(io_objects)]
+const C = ChannelConfig::new(4);
+fn f_const_zero() -> ChannelConfig {
+  ChannelConfig::new(u32:0)
+}
+fn f_const_ref() -> ChannelConfig {
+  C
+}
+fn f_runtime(depth: u32) -> ChannelConfig {
+  ChannelConfig::new(depth)
+}
+fn f_splat(depth: u32) -> ChannelConfig {
+  ChannelConfig { bypass: false, ..ChannelConfig::new(depth) }
 }
 )";
   XLS_ASSERT_OK_AND_ASSIGN(std::string converted,

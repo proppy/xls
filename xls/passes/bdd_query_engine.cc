@@ -542,7 +542,7 @@ BddQueryEngine::PredicateStatesToGivens(
         LOG(FATAL) << "Unsupported select type: " << ps.node();
       }
     } else if (ps.IsArrayUpdatePredicate()) {
-      LOG(ERROR) << "ArrayUpdatePredicate for: " << ps.node();
+      VLOG(4) << "ArrayUpdatePredicate for: " << ps.node();
       // Add an assumption that the indices are in or out of bounds.
       std::vector<BddNodeIndex> in_bounds_checks;
       in_bounds_checks.reserve(ps.indices().size());
@@ -602,8 +602,8 @@ BddNodeIndex BddQueryEngine::ConjoinGivens(
             // Iterate from high to low bits; that way, if we prune some due to
             // exceeding the complexity limit, we will preferentially retain
             // high-order bit information.
-            for (int64_t bit_index = ternary.size() - 1; bit_index >= 0;
-                 --bit_index) {
+            for (int64_t bit_index = static_cast<int64_t>(ternary.size()) - 1;
+                 bit_index >= 0; --bit_index) {
               if (ternary_ops::IsUnknown(ternary[bit_index])) {
                 continue;
               }
@@ -850,6 +850,9 @@ std::optional<SharedLeafTypeTree<TernaryVector>> BddQueryEngine::GetTernary(
     Node* node, std::optional<BddNodeIndex> assumption) const {
   if (!IsTracked(node)) {
     return std::nullopt;
+  }
+  if (node->GetType()->IsBits() && node->BitCountOrDie() == 0) {
+    return TernaryTree::CreateSingleElementTree(node->GetType(), {}).AsShared();
   }
   if (assumption.has_value() && *assumption == bdd().zero()) {
     return std::nullopt;

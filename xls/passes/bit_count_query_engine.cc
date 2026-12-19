@@ -296,6 +296,9 @@ class BitCountVisitor : public DataflowVisitor<internal::LeadingBits> {
 
   // Z3 correctness proof in bit_count_query_engine_proofs_z3.py
   absl::Status HandleAdd(BinOp* add) override {
+    if (add->BitCountOrDie() == 0) {
+      return SetSingleValue(add, internal::LeadingBits::ZeroSize());
+    }
     Node* lhs = add->operand(0);
     Node* rhs = add->operand(1);
     internal::LeadingBits lhs_cnt = GetValue(lhs).Get({});
@@ -321,6 +324,9 @@ class BitCountVisitor : public DataflowVisitor<internal::LeadingBits> {
 
   // Z3 correctness proof in bit_count_query_engine_proofs_z3.py
   absl::Status HandleSub(BinOp* sub) override {
+    if (sub->BitCountOrDie() == 0) {
+      return SetSingleValue(sub, internal::LeadingBits::ZeroSize());
+    }
     Node* lhs = sub->operand(0);
     Node* rhs = sub->operand(1);
     auto res =
@@ -390,6 +396,14 @@ class BitCountVisitor : public DataflowVisitor<internal::LeadingBits> {
 
 std::optional<SharedTernaryTree> BitCountQueryEngine::GetTernary(
     Node* node) const {
+  if (node->GetType()->IsBits() && node->BitCountOrDie() == 0) {
+    if (!IsTracked(node)) {
+      return std::nullopt;
+    }
+    return LeafTypeTree<TernaryVector>::CreateSingleElementTree(node->GetType(),
+                                                                {})
+        .AsShared();
+  }
   std::optional<SharedLeafTypeTree<internal::LeadingBits>> bits_tree =
       GetInfo(node);
   if (!bits_tree) {
@@ -539,15 +553,27 @@ absl::Status BitCountQueryEngine::MergeWithGiven(
     internal::LeadingBits& info, const internal::LeadingBits& given) const {
   int64_t leading_ones = std::max(info.leading_ones(), given.leading_ones());
   int64_t leading_zeros = std::max(info.leading_zeros(), given.leading_zeros());
+  // For any LeadingBits `x`, `leading_signs()` returns `x.count_`, while
+  // `leading_zeros()` / `leading_ones()` return `x.count_` when known and 0
+  // otherwise. Thus `leading_signs` is always >= both `leading_zeros` and
+  // `leading_ones` (e.g., merging KnownZeros(4) [zeros=4, signs=4] with
+  // SignValues(2) [zeros=0, signs=2] yields leading_signs = max(4, 2) = 4,
+  // whereas merging KnownZeros(2) with SignValues(4) yields max(2, 4) = 4).
   int64_t leading_signs = std::max(info.leading_signs(), given.leading_signs());
   XLS_RET_CHECK(leading_zeros == 0 || leading_ones == 0);
   if (leading_zeros != 0) {
-    XLS_RET_CHECK_EQ(leading_zeros, leading_signs);
+    XLS_RET_CHECK_GE(leading_signs, leading_zeros);
     XLS_RET_CHECK_EQ(leading_ones, 0);
-    info = internal::LeadingBits::KnownZeros(leading_zeros);
+    // At least one leading bit is known zero and `leading_signs` leading bits
+    // equal the sign bit, so all `leading_signs` leading bits are zero.
+    info = internal::LeadingBits::KnownZeros(leading_signs);
   } else if (leading_ones != 0) {
-    XLS_RET_CHECK_EQ(leading_ones, leading_signs);
-    info = internal::LeadingBits::KnownOnes(leading_ones);
+    XLS_RET_CHECK_GE(leading_signs, leading_ones);
+    // At least one leading bit is known one and `leading_signs` leading bits
+    // equal the sign bit, so all `leading_signs` leading bits are one.
+    info = internal::LeadingBits::KnownOnes(leading_signs);
+  } else if (leading_signs == 0) {
+    info = internal::LeadingBits::ZeroSize();
   } else {
     info = internal::LeadingBits::SignValues(leading_signs);
   }

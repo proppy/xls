@@ -526,6 +526,9 @@ DocRef Formatter::FormatAttribute(const Attribute& n) {
                 if (arg.is_backticked) {
                   pieces.push_back(arena_.MakeText(
                       absl::Substitute("$0=`$1`", arg.first, arg.second)));
+                } else if (arg.is_identifier) {
+                  pieces.push_back(arena_.MakeText(
+                      absl::Substitute("$0=$1", arg.first, arg.second)));
                 } else {
                   pieces.push_back(arena_.MakeText(
                       absl::Substitute("$0=\"$1\"", arg.first, arg.second)));
@@ -1289,12 +1292,14 @@ DocRef Formatter::FormatFormatMacro(const FormatMacro& n) {
     pieces.push_back(arena_.break1());
   }
 
-  pieces.push_back(arena_.MakeText(
-      absl::StrCat("\"", StepsToXlsFormatString(n.format()), "\"")));
+  if (n.macro() != "emit_cells!") {
+    pieces.push_back(arena_.MakeText(
+        absl::StrCat("\"", StepsToXlsFormatString(n.format()), "\"")));
 
-  if (!n.args().empty()) {
-    pieces.push_back(arena_.comma());
-    pieces.push_back(arena_.break1());
+    if (!n.args().empty()) {
+      pieces.push_back(arena_.comma());
+      pieces.push_back(arena_.break1());
+    }
   }
 
   pieces.push_back(

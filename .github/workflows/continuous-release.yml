@@ -108,7 +108,8 @@ jobs:
           cd "xls-${VERSION}-${RUNNER_OS@L}-${RUNNER_ARCH@L}/"
           [[ -f LICENSE ]]
           [[ -f THIRD_PARTY_NOTICES.txt ]]
-          [[ -f lib/libxls.so ]]
+          [[ -f libxls.so ]]
+          [[ -L lib/libxls.so && -f lib/libxls.so ]]
           for header in \
             c_api.h \
             c_api_dslx.h \
@@ -198,7 +199,13 @@ jobs:
           EOF
           g++ -std=c++17 -Iinclude /tmp/libxls_smoke.cc -Llib -lxls -Wl,-rpath,"${PWD}/lib" -o /tmp/libxls_smoke
           /tmp/libxls_smoke
-          python3 -c 'import ctypes; lib = ctypes.CDLL("./lib/libxls.so"); assert hasattr(lib, "xls_optimize_ir"); assert hasattr(lib, "xls_optimize_ir_with_flags")'
+          python3 - <<'EOF'
+          import ctypes
+          for p in ("./libxls.so", "./lib/libxls.so"):
+            lib = ctypes.CDLL(p)
+            assert hasattr(lib, "xls_optimize_ir")
+            assert hasattr(lib, "xls_optimize_ir_with_flags")
+          EOF
 
       - name: Generate release changelog
         env:

@@ -48,6 +48,8 @@
 #include "xls/dslx/frontend/scanner.h"
 #include "xls/dslx/virtualizable_file_system.h"
 #include "xls/ir/channel.h"
+#include "xls/ir/format_preference.h"
+#include "xls/ir/format_strings.h"
 
 namespace xls::dslx {
 
@@ -589,6 +591,66 @@ struct Foo {
   EXPECT_EQ(sink->owner(), builtin_stubs_.get());
   ASSERT_TRUE(sink->impl().has_value());
   EXPECT_TRUE((*sink->impl())->GetFunction("send").has_value());
+}
+
+TEST_F(ParserTest, IOObjectsNoFeatureFlagChannelStrictnessUsed) {
+  constexpr std::string_view kProgram = R"(
+const S = ChannelStrictness::TOTAL_ORDER;
+)";
+  EXPECT_THAT(ParseWithBuiltinStubs(kProgram),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`ChannelStrictness` requires "
+                                 "#![feature(io_objects)]")));
+}
+
+TEST_F(ParserTest, IOObjectsNoFeatureFlagFlowControlType) {
+  constexpr std::string_view kProgram = R"(
+fn f(x: FlowControl) {}
+)";
+  EXPECT_THAT(ParseWithBuiltinStubs(kProgram),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`FlowControl` requires "
+                                 "#![feature(io_objects)]")));
+}
+
+TEST_F(ParserTest, IOObjectsNoFeatureFlagChannelConfigNew) {
+  constexpr std::string_view kProgram = R"(
+const C = ChannelConfig::new(u32:4);
+)";
+  EXPECT_THAT(ParseWithBuiltinStubs(kProgram),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`ChannelConfig` requires "
+                                 "#![feature(io_objects)]")));
+}
+
+TEST_F(ParserTest, IOObjectsNoFeatureFlagUserDefinedSameNames) {
+  constexpr std::string_view kProgram = R"(
+const ChannelStrictness = u32:2;
+
+enum FlowControl : u2 {
+  A = 0,
+  B = 1,
+}
+
+struct ChannelConfig {
+  x: FlowControl,
+}
+
+impl ChannelConfig {
+  fn new() -> ChannelConfig {
+    ChannelConfig { x: FlowControl::A }
+  }
+}
+
+fn f(x: FlowControl, y: u32) -> (ChannelConfig, u32) {
+  let _ = x;
+  let z = match y {
+    Source => Source + ChannelStrictness,
+  };
+  (ChannelConfig::new(), z)
+}
+)";
+  XLS_EXPECT_OK(ParseWithBuiltinStubs(kProgram));
 }
 
 TEST_F(ParserTest, EmptyTrait) {
@@ -1280,6 +1342,105 @@ TEST_F(ParserTest, ParseLetExpressionWithShadowing) {
   EXPECT_EQ(name_ref->ToString(), "x");
   EXPECT_EQ(std::get<const NameDef*>(name_ref->name_def()),
             std::get<NameDef*>(second_let->pattern()));
+}
+
+TEST_F(ParserTest, RejectsParametricShadowing) {
+  for (std::string_view program : {
+           "fn f<N: u32>() { const N = u32:0; }",
+           "fn f<N: u32>() { let N = u32:0; }",
+           "fn f<N: u32>() { let (x, (N,)) = (u32:0, (u32:0,)); }",
+           "fn f<N: u32>() { { let N = u32:0; }; }",
+           "fn f<N: u32>() { for (N, acc) in u32:0..4 { acc }(u32:0) }",
+           "fn f<N: u32>() { const for (i, N) in u32:0..4 { N }(u32:0) }",
+           "fn f<N: u32>() { unroll_for! (N, acc) in u32:0..4 { acc }(u32:0) }",
+           "fn f<N: u32>(N: u32) { N }",
+           "fn f<N: u32>() { |N: u32| { N } }",
+           "fn f<N: u32>() { |N| N }",
+           "fn f<N: u32>() { type N = u32; }",
+           "fn f<N: u32, M: u32 = {{ let N = u32:0; N }}>() {}",
+           "fn f<N: u32 = {{ let N = u32:0; N }}>() {}",
+       }) {
+    SCOPED_TRACE(program);
+    EXPECT_THAT(Parse(program),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Cannot shadow parametric binding `N`")));
+  }
+}
+
+TEST_F(ParserTest, RejectsInheritedParametricShadowing) {
+  for (std::string_view program : {
+           "struct S<N: u32> {} impl S<N> { fn f(self) { let N = u32:0; } }",
+           "struct S<N: u32> {} impl S<N> { fn f(N: u32) {} }",
+           "struct S<N: u32> {} impl S<N> { fn f<N: u32>() {} }",
+           "struct S<N: u32> {} impl S<N> { fn N(self) {} }",
+           "struct S<N: u32> {} impl S<N> { const N = u32:0; }",
+           "struct S<N: u32> {} impl S<N> { type N = u32; }",
+           "proc P<N: u32> { N: u32, }",
+           "proc P<N: u32> { config(N: u32) { () } init { () } "
+           "next(state: ()) { state } }",
+           "proc P<N: u32> {} impl P<N> { fn f(self) { const N = u32:0; } }",
+       }) {
+    SCOPED_TRACE(program);
+    EXPECT_THAT(Parse(program),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Cannot shadow parametric binding `N`")));
+  }
+}
+
+TEST_F(ParserTest, RejectsTypeParametricShadowing) {
+  for (std::string_view program : {
+           "#![feature(generics)] fn f<T: type>() { type T = u32; }",
+           "#![feature(generics)] fn f<T: type>(T: u32) {}",
+           "#![feature(generics)] struct S<T: type> {} "
+           "impl S<T> { fn f(self) { let T = u32:0; } }",
+       }) {
+    SCOPED_TRACE(program);
+    EXPECT_THAT(Parse(program),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Cannot shadow parametric binding `T`")));
+  }
+}
+
+TEST_F(ParserTest, DuplicateParametricBinding) {
+  EXPECT_THAT(Parse("fn f<N: u32, N: u32>() {}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Duplicate parametric binding: `N`")));
+}
+
+TEST_F(ParserTest, ParametricShadowingDiagnostic) {
+  EXPECT_THAT(
+      Parse("fn f<N: u32>() { let N = u32:0; }").status(),
+      IsPosError("ParseError",
+                 HasSubstr("Cannot shadow parametric binding `N` defined at "
+                           "<no-file>:1:6-1:7")));
+}
+
+TEST_F(ParserTest, ParametricNamesDoNotLeakAcrossScopes) {
+  ExpectParsesSuccessfully(R"(
+fn f<N: u32>() { const N_MOD = N % u32:4; N_MOD }
+fn g<N: u32>() { N }
+fn h() { let N = u32:0; let N = N + u32:1; N }
+struct S<N: u32> { N: u32 }
+struct T<N: u32> {}
+impl T<N> { fn f(self) { N } }
+fn k() { |N: u32| { N } }
+fn match_parametric<N: u32>(x: u32) { match x { N => u32:0, _ => x } }
+)");
+}
+
+TEST(BindingsTest, ParametricBindingsFollowScope) {
+  FileTable file_table;
+  Module module("test", /*fs_path=*/std::nullopt, file_table);
+  NameDef* name_def = module.Make<NameDef>(FakeSpan(), "N", nullptr);
+  Bindings outer;
+  Bindings inner(&outer);
+  inner.AddParametricBinding(name_def);
+  Bindings nested(&inner);
+  EXPECT_EQ(nested.GetParametricBinding("N"), name_def);
+  EXPECT_EQ(outer.GetParametricBinding("N"), nullptr);
+  outer.ConsumeChild(&inner);
+  EXPECT_EQ(outer.GetParametricBinding("N"), name_def);
+  EXPECT_EQ(outer.ResolveNameOrNullopt("N"), AnyNameDef{name_def});
 }
 
 TEST_F(ParserTest, ParseBlockMultiLet) {
@@ -2418,6 +2579,36 @@ TEST_F(ParserTest, UseTwoItemsFromModule) {
 use foo::{BAR, BAZ};
 fn main() -> u32 {
     BAR + BAZ
+})");
+}
+
+TEST_F(ParserTest, UseFunctionInvokedWithExplicitParametrics) {
+  RoundTrip(R"(#![feature(use_syntax)]
+
+use foo::{bar, N};
+fn main() -> u32 {
+    bar<N>(1)
+})");
+}
+
+TEST_F(ParserTest, UseModuleParametricStructReferences) {
+  RoundTrip(R"(#![feature(use_syntax)]
+
+use foo;
+fn f() -> foo::S<u32:8>[1] {
+    foo::S<u32:8>[1]:[foo::S<u32:8> { x: u8:1 }]
+}
+fn g() -> u32 {
+    foo::S<u32:8>::X
+})");
+}
+
+TEST_F(ParserTest, UseModuleMemberComparison) {
+  RoundTrip(R"(#![feature(use_syntax)]
+
+use foo;
+fn f(y: u32) -> bool {
+    if foo::X < y { foo::X < foo::Y } else { y > foo::Y }
 })");
 }
 
@@ -4912,6 +5103,35 @@ const x)";
                "shadowing an existing definition from <no-file>:1:1-1:10"));
 }
 
+TEST_F(ParserTest, ConstShadowsUse) {
+  constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
+use foo::C;
+const C = u32:5;
+)";
+  EXPECT_THAT(Parse(kProgram),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Constant definition is shadowing an existing "
+                                 "definition")));
+}
+
+TEST_F(ParserTest, MemberShadowsUse) {
+  EXPECT_THAT(Parse(R"(#![feature(use_syntax)]
+use foo::S;
+struct S {}
+)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("already contains a member named `S`")));
+}
+
+TEST_F(ParserTest, UseShadowsMember) {
+  EXPECT_THAT(Parse(R"(#![feature(use_syntax)]
+struct S {}
+use foo::S;
+)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("already contains a member named `S`")));
+}
+
 TEST_F(ParserTest, ConstParseErrorIncludesContext) {
   constexpr std::string_view kProgram = R"(const x = 1)";
   Scanner s{file_table_, Fileno(0), std::string(kProgram)};
@@ -6597,24 +6817,27 @@ TEST_F(ParserTest, TabulateAttributeInvalidIntegerValueFailure) {
   EXPECT_THAT(
       Parse(R"(#[tabulate(domains = 1)] fn f(x: u4) -> u4 { x })"),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("The 'tabulate' attribute only accepts an optional "
-                         "'domains' argument that is a backtick-quoted DSLX "
-                         "string.")));
+               HasSubstr("The 'tabulate' attribute only accepts optional "
+                         "'domains' (backtick-quoted DSLX string), "
+                         "'row_md_fn' (identifier), and 'headers' (quoted "
+                         "string) arguments.")));
 }
 
 TEST_F(ParserTest, TabulateAttributeUnexpectedArgFailure) {
   EXPECT_THAT(
       Parse(R"(#[tabulate(unknown_key = "foo")] fn f(x: u4) -> u4 { x })"),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("The 'tabulate' attribute only accepts an optional "
-                         "'domains' argument that is a backtick-quoted DSLX "
-                         "string.")));
+               HasSubstr("The 'tabulate' attribute only accepts optional "
+                         "'domains' (backtick-quoted DSLX string), "
+                         "'row_md_fn' (identifier), and 'headers' (quoted "
+                         "string) arguments.")));
   EXPECT_THAT(
       Parse(R"(#[tabulate(foo = `u4:0..2`)] fn f(x: u4) -> u4 { x })"),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("The 'tabulate' attribute only accepts an optional "
-                         "'domains' argument that is a backtick-quoted DSLX "
-                         "string.")));
+               HasSubstr("The 'tabulate' attribute only accepts optional "
+                         "'domains' (backtick-quoted DSLX string), "
+                         "'row_md_fn' (identifier), and 'headers' (quoted "
+                         "string) arguments.")));
 }
 
 TEST_F(ParserTest, TabulateAttributeOnProcFailure) {
@@ -6639,9 +6862,10 @@ fn f(x: u4) -> u4 {
   EXPECT_THAT(
       Parse(kProgram),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("The 'tabulate' attribute only accepts an optional "
-                         "'domains' argument that is a backtick-quoted DSLX "
-                         "string.")));
+               HasSubstr("The 'tabulate' attribute only accepts optional "
+                         "'domains' (backtick-quoted DSLX string), "
+                         "'row_md_fn' (identifier), and 'headers' (quoted "
+                         "string) arguments.")));
 }
 
 TEST_F(ParserTest, TabulateAttributeDuplicateDomainsFailure) {
@@ -6676,6 +6900,97 @@ struct S {
   EXPECT_THAT(Parse(kProgram),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("#[tabulate] is only valid on a function.")));
+}
+
+TEST_F(ParserTest, TabulateAttributeDuplicateRowMdFnFailure) {
+  EXPECT_THAT(
+      Parse(R"(#[tabulate(row_md_fn=a, row_md_fn=b)] fn f(x: u4) -> u4 { x })"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Duplicate 'row_md_fn' argument in 'tabulate' "
+                         "attribute.")));
+}
+
+TEST_F(ParserTest, TabulateAttributeDuplicateHeadersFailure) {
+  EXPECT_THAT(
+      Parse(
+          R"(#[tabulate(headers="a|b", headers="c|d")] fn f(x: u4) -> u4 { x })"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Duplicate 'headers' argument in 'tabulate' "
+                         "attribute.")));
+}
+
+TEST_F(ParserTest, TabulateAttributeInvalidRowMdFnQuotedFailure) {
+  EXPECT_THAT(
+      Parse(R"(#[tabulate(row_md_fn="fmt_f")] fn f(x: u4) -> u4 { x })"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("'row_md_fn' (identifier)")));
+}
+
+TEST_F(ParserTest, TabulateAttributeInvalidHeadersNotQuotedFailure) {
+  EXPECT_THAT(Parse(R"(#[tabulate(headers=foo)] fn f(x: u4) -> u4 { x })"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("'headers' (quoted string)")));
+  EXPECT_THAT(Parse(R"(#[tabulate(headers=`a|b`)] fn f(x: u4) -> u4 { x })"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("'headers' (quoted string)")));
+}
+
+TEST_F(ParserTest, EmitFmtAndEmitCellsMacros) {
+  constexpr std::string_view kProgram = R"(fn f(a: u3, b: u3) {
+    emit_fmt!("{} | {:x}", a, b);
+    emit_cells!(a, b, "zero");
+})";
+  std::unique_ptr<Module> module = RoundTrip(kProgram);
+  ASSERT_NE(module, nullptr);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f,
+                           module->GetMemberOrError<Function>("f"));
+  ASSERT_EQ(f->body()->statements().size(), 2);
+  auto* fmt_macro = dynamic_cast<FormatMacro*>(
+      std::get<Expr*>(f->body()->statements()[0]->wrapped()));
+  ASSERT_NE(fmt_macro, nullptr);
+  EXPECT_EQ(fmt_macro->macro(), "emit_fmt!");
+  EXPECT_EQ(fmt_macro->args().size(), 2);
+
+  auto* cells_macro = dynamic_cast<FormatMacro*>(
+      std::get<Expr*>(f->body()->statements()[1]->wrapped()));
+  ASSERT_NE(cells_macro, nullptr);
+  EXPECT_EQ(cells_macro->macro(), "emit_cells!");
+  EXPECT_EQ(cells_macro->args().size(), 3);
+  ASSERT_EQ(cells_macro->format().size(), 5);
+  EXPECT_EQ(cells_macro->format()[0], FormatStep(FormatPreference::kDefault));
+  EXPECT_EQ(cells_macro->format()[1], FormatStep(std::string("|")));
+  EXPECT_EQ(cells_macro->format()[2], FormatStep(FormatPreference::kDefault));
+  EXPECT_EQ(cells_macro->format()[3], FormatStep(std::string("|")));
+  EXPECT_EQ(cells_macro->format()[4], FormatStep(FormatPreference::kDefault));
+}
+
+TEST_F(ParserTest, EmitCellsEmptyArgsFailure) {
+  EXPECT_THAT(Parse(R"(fn f() { emit_cells!(); })"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("emit_cells! macro must have at least 1 "
+                                 "argument.")));
+}
+
+TEST_F(ParserTest, EmitCellsParametricsFailure) {
+  EXPECT_THAT(Parse(R"(fn f(x: u3) { emit_cells!<u32:1>(x); })"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("emit_cells! macro does not expect "
+                                 "parametric arguments.")));
+}
+
+TEST_F(ParserTest, EmitFmtNonLiteralFormatFailure) {
+  EXPECT_THAT(Parse(R"(fn f(x: u3) { emit_fmt!(x); })"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Expected a literal format string")));
+}
+
+TEST_F(ParserTest, ConstWildcardFailure) {
+  EXPECT_THAT(Parse(R"(fn f() { const _ = u32:1; })"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Constant definitions")));
+  EXPECT_THAT(Parse(R"(fn f() { const (_) = u32:1; })"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Constant definitions")));
 }
 
 }  // namespace xls::dslx

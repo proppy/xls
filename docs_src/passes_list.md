@@ -108,6 +108,10 @@ Key optimizations performed by this pass include:
     *   **Multiply by Positive Power of Two**: `umul(x, 2^K)` and
         `smul(x, 2^K)` are replaced by resizing `x` and left-shifting by `K`
         (`shll(x, K)`).
+    *   **Multiply by Variable Power of Two**: `umul(x, decode(K))` and
+        `umul(x, shll(2^L, K))` are replaced with left shifts by `L` and `K`
+        (where `L` is zero for `decode`). The transformation preserves the
+        zero result produced when `K + L` reaches the one-hot operand width.
     *   **Multiply by Small Constant (when `SplitsEnabled(opt_level)` is
         true, at `opt_level >= 3`)**: Multiplication by a positive constant
         requiring at most one adder/subtractor is decomposed into shifts and
@@ -6004,9 +6008,11 @@ Key aspects of `RamRewritePass` include:
 
 3.  **Channel Cleanup and Scoping**:
     After replacing all `send` and `receive` operations in topological order,
-    the pass removes the old channels from the package (or removes the old
-    `ChannelInterface`s from the target `Proc` when `proc_name` is set and
-    channels are proc-scoped).
+    the pass removes the old channels from the package (or, when channels
+    are proc-scoped, updates `ProcInstantiation` arguments and replaces the
+    old `ChannelInterface`s on the target `Proc`—defaulting to the top proc
+    when `proc_name` is omitted—and any child procs to which those channels
+    are forwarded).
 
 
 [Header](http://github.com/google/xls/tree/main/xls/passes/ram_rewrite_pass.h)

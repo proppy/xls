@@ -197,6 +197,9 @@ class AbstractEvaluator {
   Vector BitwiseXor(Span a, Span b) const { return BitwiseXor({a, b}); }
 
   Vector Gate(const Element& a, const Span& b) {
+    if (b.empty()) {
+      return {};
+    }
     return BitwiseAnd(SignExtend({a}, b.size()), b);
   }
 
@@ -213,7 +216,7 @@ class AbstractEvaluator {
 
   Vector Concat(SpanOfSpan inputs) {
     Vector result;
-    for (int64_t i = inputs.size() - 1; i >= 0; --i) {
+    for (int64_t i = static_cast<int64_t>(inputs.size()) - 1; i >= 0; --i) {
       result.insert(result.end(), inputs[i].begin(), inputs[i].end());
     }
     return result;
@@ -225,6 +228,9 @@ class AbstractEvaluator {
 
   Element SLessThan(Span a, Span b) {
     CHECK_EQ(a.size(), b.size());
+    if (a.empty()) {
+      return Zero();
+    }
     Element same_sign = Xnor(a.back(), b.back());
     if (a.size() == 1) {
       // If 1 bit then slessthen if not the same sign and a is negative.
@@ -246,7 +252,7 @@ class AbstractEvaluator {
     CHECK_EQ(a.size(), b.size());
     Element result = Zero();
     Element upper_bits_lte = One();
-    for (int64_t i = a.size() - 1; i >= 0; --i) {
+    for (int64_t i = static_cast<int64_t>(a.size()) - 1; i >= 0; --i) {
       result = Or(result, And(upper_bits_lte, And(Not(a[i]), b[i])));
       upper_bits_lte = And(upper_bits_lte, Or(Not(a[i]), b[i]));
     }
@@ -283,7 +289,7 @@ class AbstractEvaluator {
     Element all_zero = One();
     Element any_one = Zero();
     Vector result;
-    for (int64_t i = input.size() - 1; i >= 0; --i) {
+    for (int64_t i = static_cast<int64_t>(input.size()) - 1; i >= 0; --i) {
       result.push_back(And(all_zero, input[i]));
       all_zero = And(all_zero, Not(input[i]));
       any_one = Or(any_one, input[i]);
@@ -438,9 +444,13 @@ class AbstractEvaluator {
     return Concat({Vector(new_width - input.size(), Zero()), input});
   }
 
+  // A zero-width input has no sign bit and represents 0, so it extends with
+  // zeros (matching `bits_ops::SignExtend`).
   Vector SignExtend(Span input, int64_t new_width) {
-    CHECK_GE(input.size(), 1);
     CHECK_GE(new_width, input.size());
+    if (input.empty()) {
+      return Vector(new_width, Zero());
+    }
     return Concat({Vector(new_width - input.size(), input.back()), input});
   }
 
@@ -478,6 +488,10 @@ class AbstractEvaluator {
   Vector Add(Span a, Span b) { return std::move(AddWithCarry(a, b).result); }
 
   OverflowResult AddWithSignedOverflow(Span a, Span b) {
+    CHECK_EQ(a.size(), b.size());
+    if (a.empty()) {
+      return {.overflow = Zero(), .result = {}};
+    }
     OverflowResult res = AddWithCarry(a, b);
     // Overflow has occurred if sign changes but the sign of the inputs are the
     // same sign. Otherwise overflow can't happen due to 2s complement domain.
@@ -502,6 +516,10 @@ class AbstractEvaluator {
   }
 
   OverflowResult SubWithSignedUnderflow(Span a, Span b) {
+    CHECK_EQ(a.size(), b.size());
+    if (a.empty()) {
+      return {.overflow = Zero(), .result = {}};
+    }
     OverflowResult sub = SubWithUnsignedUnderflow(a, b);
     // 0 - int_min is an underflow so we need to check it separately. NB That
     // all positive non-zero RHS values end up with the sign being wrong except
@@ -525,7 +543,12 @@ class AbstractEvaluator {
     return Sub(Vector(x.size(), Zero()), x);
   }
 
-  Vector Abs(Span x) { return IfBits(x.back(), Neg(x), x); }
+  Vector Abs(Span x) {
+    if (x.empty()) {
+      return {};
+    }
+    return IfBits(x.back(), Neg(x), x);
+  }
 
   // Signed multiplication of two Vectors.
   // Returns a Vector of a.size() + b.size().
@@ -535,6 +558,9 @@ class AbstractEvaluator {
   // (by Karen Miller).
   // This will be optimized in the future.
   Vector SMul(Span a, Span b) {
+    if (a.empty() || b.empty()) {
+      return Vector(a.size() + b.size(), Zero());
+    }
     int max = std::max(a.size(), b.size());
     Vector temp_a = SignExtend(a, max * 2);
     Vector temp_b = SignExtend(b, max * 2);
@@ -543,6 +569,14 @@ class AbstractEvaluator {
   }
 
   OverflowResult SMulWithOverflow(Span a, Span b, int64_t output_width) {
+    CHECK_GE(output_width, 0);
+    if (a.empty() || b.empty()) {
+      return {.overflow = Zero(), .result = Vector(output_width, Zero())};
+    }
+    if (output_width == 0) {
+      return {.overflow = And(OrReduce(a).back(), OrReduce(b).back()),
+              .result = {}};
+    }
     Vector mul = SMul(a, b);
     if (output_width >= a.size() + b.size()) {
       Element sign = mul.back();
@@ -714,7 +748,7 @@ class AbstractEvaluator {
 
     Vector q(n.size(), Zero());
     Vector r(d.size(), Zero());
-    for (int64_t i = q.size() - 1; i >= 0; --i) {
+    for (int64_t i = static_cast<int64_t>(q.size()) - 1; i >= 0; --i) {
       // Shift the next bit of n into r.
       r.insert(r.begin(), n[i]);
       // Now: r.size() == d.size() + 1 == divisor.size().
@@ -823,6 +857,11 @@ class AbstractEvaluator {
       std::optional<const Span> default_value = std::nullopt) {
     // Turn the binary selector into a one-hot selector.
     auto cases = absl::MakeConstSpan(cases_vec);
+    if (cases.empty()) {
+      CHECK(default_value.has_value())
+          << "Selector has no default value and no cases";
+      return SpanToVec(*default_value);
+    }
     Vector one_hot_selector;
     int64_t max_cases = 0;
     for (int64_t i = 0; i < cases.size(); ++i) {
@@ -863,6 +902,9 @@ class AbstractEvaluator {
       CHECK(default_value.has_value())
           << "Selector has no default value and no cases";
       return SpanToVec(*default_value);
+    }
+    if (selector.empty()) {
+      return SpanToVec(cases.front());
     }
     int64_t case_bits = Bits::MinBitCountUnsigned(
         cases.size() - (default_value.has_value() ? 0 : 1));
@@ -920,7 +962,7 @@ class AbstractEvaluator {
       cases.remove_suffix(1);
     }
     Vector result(default_value.begin(), default_value.end());
-    for (int64_t i = selector.size() - 1; i >= 0; --i) {
+    for (int64_t i = static_cast<int64_t>(selector.size()) - 1; i >= 0; --i) {
       result = IfBits(selector[i], /*consequent=*/cases[i],
                       /*alternate=*/result);
     }

@@ -55,6 +55,7 @@
 #include "xls/dslx/frontend/ast_node.h"
 #include "xls/dslx/frontend/ast_node_visitor_with_default.h"
 #include "xls/dslx/frontend/ast_utils.h"
+#include "xls/dslx/frontend/builtin_stubs_utils.h"
 #include "xls/dslx/frontend/module.h"
 #include "xls/dslx/frontend/pos.h"
 #include "xls/dslx/frontend/proc_id.h"
@@ -1338,6 +1339,34 @@ absl::Status FunctionConverter::HandleBuiltinConfiguredValueOr(
   return absl::OkStatus();
 }
 
+absl::Status FunctionConverter::HandleBuiltinChannelConfigNew(
+    const Invocation* node) {
+  XLS_RET_CHECK_EQ(node->args().size(), 1);
+  XLS_RETURN_IF_ERROR(Visit(node->args()[0]));
+  XLS_ASSIGN_OR_RETURN(BValue depth, Use(node->args()[0]));
+  Def(node, [&](const SourceInfo& loc) {
+    // LINT.IfChange(channel_config_fields)
+    // Field order must match `struct ChannelConfig` in `builtin_stubs.x`.
+    BValue bypass = function_builder_->Literal(UBits(1, 1), loc);
+    BValue zero = function_builder_->Literal(UBits(0, 32), loc);
+    BValue register_push_outputs = function_builder_->Ne(depth, zero, loc);
+    BValue register_pop_outputs = function_builder_->Literal(UBits(0, 1), loc);
+    BValue strictness = function_builder_->Literal(
+        UBits(static_cast<uint64_t>(kDefaultChannelStrictness), 3), loc);
+    BValue flow_control = function_builder_->Literal(
+        UBits(static_cast<uint64_t>(kDefaultChannelFlowControl), 2), loc);
+    return function_builder_->Tuple(
+        {depth, bypass, register_push_outputs, register_pop_outputs, strictness,
+         flow_control},
+        loc);
+    // LINT.ThenChange(
+    //   ../frontend/builtin_stubs.x:channel_config_fields,
+    //   ../bytecode/bytecode_emitter.cc:channel_config_fields,
+    // )
+  });
+  return absl::OkStatus();
+}
+
 absl::Status FunctionConverter::HandleBuiltinWideningCast(
     const Invocation* node) {
   XLS_RET_CHECK_EQ(node->args().size(), 1);
@@ -2034,6 +2063,11 @@ absl::StatusOr<BValue> FunctionConverter::HandleMatcher(
                                                 : lt(matched_value, limit));
             },
             [&](NameRef* n) -> absl::StatusOr<BValue> {
+              // A `use`d name has no IR value of its own; visit it like any
+              // other expression.
+              if (IsExternNameRef(*n).has_value()) {
+                return equality();
+              }
               // Comparing for equivalence to a (referenced) name.
               const auto* name_def = std::get<const NameDef*>(n->name_def());
               XLS_ASSIGN_OR_RETURN(BValue to_match, Use(name_def));
@@ -2241,8 +2275,15 @@ absl::StatusOr<BValue> FunctionConverter::HandleMap(const Invocation* node) {
       return DefMapWithBuiltin(node, name_ref, node->args()[0],
                                node_parametric_env.value());
     }
-    XLS_ASSIGN_OR_RETURN(
-        mapped_fn, module_->GetMemberOrError<Function>(name_ref->identifier()));
+    Module* fn_module = module_;
+    if (std::optional<const UseTreeEntry*> tree_entry =
+            IsExternNameRef(*name_ref)) {
+      XLS_ASSIGN_OR_RETURN(const ImportedInfo* info,
+                           current_type_info_->GetImportedOrError(*tree_entry));
+      fn_module = info->module;
+    }
+    XLS_ASSIGN_OR_RETURN(mapped_fn, fn_module->GetMemberOrError<Function>(
+                                        name_ref->identifier()));
   } else if (auto* colon_ref = dynamic_cast<ColonRef*>(fn_node)) {
     std::optional<ImportSubject> import = colon_ref->ResolveImportSubject();
     XLS_RET_CHECK(import.has_value());
@@ -2253,6 +2294,12 @@ absl::StatusOr<BValue> FunctionConverter::HandleMap(const Invocation* node) {
   } else {
     return absl::UnimplementedError(
         absl::StrCat("Unhandled function mapping: ", fn_node->ToString()));
+  }
+
+  if (IsChannelConfigNew(mapped_fn)) {
+    return absl::UnimplementedError(
+        "Passing `ChannelConfig::new` directly as a function value is not "
+        "supported; wrap it in a lambda or helper function.");
   }
 
   std::vector<std::string> free = mapped_fn->GetFreeParametricKeys();
@@ -2653,6 +2700,12 @@ absl::Status FunctionConverter::HandleAssertBuiltin(const Invocation* node,
 }
 
 absl::Status FunctionConverter::HandleFormatMacro(const FormatMacro* node) {
+  if (IsEmitMacro(*node)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s cannot be converted to IR; it is only supported during bytecode "
+        "interpretation @ %s",
+        node->macro(), node->span().ToString(file_table())));
+  }
   XLS_RET_CHECK(implicit_token_data_.has_value())
       << "Invoking " << node->macro()
       << "(), but no implicit token is present for caller @ "
@@ -2947,6 +3000,14 @@ absl::Status FunctionConverter::HandleBuiltinWrite(const Invocation* node) {
 
 absl::Status FunctionConverter::HandleInvocation(const Invocation* node) {
   VLOG(5) << "FunctionConverter::HandleInvocation: " << node->ToString();
+  if (node->callee()->kind() == AstNodeKind::kColonRef ||
+      node->callee()->kind() == AstNodeKind::kFunctionRef) {
+    absl::optional_ref<const InvocationData> inv_data =
+        current_type_info_->GetInvocationData(node);
+    if (inv_data.has_value() && IsChannelConfigNew(inv_data->callee())) {
+      return HandleBuiltinChannelConfigNew(node);
+    }
+  }
   XLS_ASSIGN_OR_RETURN(std::string called_name, GetCalleeIdentifier(node));
   auto accept_args = [&]() -> absl::StatusOr<std::vector<BValue>> {
     std::vector<BValue> values;
@@ -4018,6 +4079,27 @@ std::vector<InterpValue> GetChannelArrayLeafReferencesInScopeOrder(
   return current;
 }
 
+// Flattens `channel_or_array` into `(leaf_channel_ref, index_suffix)` pairs
+// in `leaves`, appending underscore-separated indices to `suffix` (e.g. `1_0`
+// for `x[1][0]`).
+void AppendChannelArrayLeavesWithSuffixes(
+    const InterpValue& channel_or_array, std::string_view suffix,
+    std::vector<std::pair<InterpValue, std::string>>& leaves) {
+  if (!channel_or_array.IsChannelArray()) {
+    leaves.push_back({channel_or_array, std::string(suffix)});
+    return;
+  }
+  const std::vector<InterpValue>& elements =
+      channel_or_array.GetChannelArrayOrDie().elements();
+  for (size_t i = 0; i < elements.size(); ++i) {
+    AppendChannelArrayLeavesWithSuffixes(
+        elements[i],
+        suffix.empty() ? absl::StrCat(i)
+                       : absl::StrCat(suffix, kBetweenDimsSeparator, i),
+        leaves);
+  }
+}
+
 }  // namespace
 
 void FunctionConverter::PopulateChannelOrArrayIdToObject(
@@ -4039,6 +4121,89 @@ void FunctionConverter::PopulateChannelOrArrayIdToObject(
   }
 }
 
+void FunctionConverter::ComputeElementChannelNames(
+    const ProcDef* proc_def,
+    const InterpValue::ProcInitializer& canonical_initializer,
+    absl::Span<const InterpValue> spawnees) {
+  element_channel_names_.clear();
+  const ChannelManager& manager = current_type_info_->channel_manager();
+  auto add_array = [&](const InterpValue& array,
+                       std::optional<std::string_view> own_member) {
+    std::vector<std::pair<InterpValue, std::string>> elements;
+    AppendChannelArrayLeavesWithSuffixes(array, /*suffix=*/"", elements);
+    absl::flat_hash_map<std::string_view, int64_t> name_counts;
+    bool any_named_channel = false;
+    for (const auto& [element, suffix] : elements) {
+      if (absl::optional_ref<const IoObjectName> name =
+              manager.GetName(proc_def, element);
+          name.has_value()) {
+        ++name_counts[name->name];
+      }
+      std::optional<const ImplicitChannelDecl*> decl =
+          manager.GetImplicitChannelDecl(proc_def, element);
+      any_named_channel |= decl.has_value() && (*decl)->name.has_value();
+    }
+    for (const auto& [element, suffix] : elements) {
+      const int64_t id = GetChannelOrArrayId(element);
+      if (absl::optional_ref<const IoObjectName> name =
+              manager.GetName(proc_def, element);
+          name.has_value()) {
+        if (name_counts[name->name] > 1) {
+          // Shared `set_name`: append index suffix (e.g. `feed__0`, `feed__1`).
+          element_channel_names_[id] = ElementChannelName{
+              .name = absl::StrCat(name->name, kNameAndDimsSeparator, suffix),
+              .shared_by_array_id = GetChannelOrArrayId(array)};
+        } else {
+          // Unique `set_name`: use as-is (e.g. `x`).
+          element_channel_names_[id] = ElementChannelName{.name = name->name};
+        }
+      } else if (own_member.has_value() && any_named_channel) {
+        // Unnamed element in a partly-named own array:
+        // `<own_member>__<indices>`.
+        element_channel_names_[id] = ElementChannelName{
+            .name = absl::StrCat(*own_member, kNameAndDimsSeparator, suffix)};
+      }
+    }
+  };
+  for (int64_t i = 0; i < canonical_initializer.members().size(); ++i) {
+    if (canonical_initializer.members()[i].IsChannelArray()) {
+      add_array(canonical_initializer.members()[i],
+                proc_def->members()[i]->name());
+    }
+  }
+  for (const InterpValue& spawnee : spawnees) {
+    for (const InterpValue& member :
+         spawnee.GetProcInitializerOrDie().members()) {
+      if (member.IsChannelArray()) {
+        add_array(member, std::nullopt);
+      }
+    }
+  }
+}
+
+const FunctionConverter::ElementChannelName*
+FunctionConverter::FindElementChannelName(
+    const ImplicitChannelDecl& decl) const {
+  const ChannelManager& manager = current_type_info_->channel_manager();
+  const ElementChannelName* result = nullptr;
+  for (const InterpValue& end : {decl.out_end, decl.in_end}) {
+    if (decl.name.has_value() &&
+        !manager.GetName(decl.caller, end).has_value()) {
+      continue;
+    }
+    if (auto it = element_channel_names_.find(GetChannelOrArrayId(end));
+        it != element_channel_names_.end()) {
+      if (it->second.shared_by_array_id.has_value()) {
+        return &it->second;
+      }
+      if (result == nullptr) {
+        result = &it->second;
+      }
+    }
+  }
+  return result;
+}
+
 absl::StatusOr<Channel*> FunctionConverter::GetOrDefineImplicitChannel(
     const ImplicitChannelDecl& decl, const StructMemberNode* member,
     const TypeInfo* type_info) {
@@ -4048,8 +4213,18 @@ absl::StatusOr<Channel*> FunctionConverter::GetOrDefineImplicitChannel(
     XLS_RET_CHECK(std::holds_alternative<Channel*>(it->second));
     return std::get<Channel*>(it->second);
   }
-  XLS_ASSIGN_OR_RETURN(Channel * channel, channel_scope_->DefineImplicitChannel(
-                                              decl, member, type_info));
+  const ElementChannelName* element_name = FindElementChannelName(decl);
+  std::string_view name =
+      element_name != nullptr
+          ? std::string_view(element_name->name)
+          : (decl.name.has_value() ? std::string_view(decl.name->name)
+                                   : decl.GetNamedMember()->name());
+  XLS_ASSIGN_OR_RETURN(std::string base_channel_name,
+                       channel_scope_->CreateUniqueBaseChannelName(
+                           name, /*is_reserved_name=*/decl.name.has_value()));
+  XLS_ASSIGN_OR_RETURN(Channel * channel,
+                       channel_scope_->DefineImplicitChannel(
+                           base_channel_name, member, type_info));
   for (const InterpValue& end : {decl.out_end, decl.in_end}) {
     PopulateChannelOrArrayIdToObject(end, channel);
   }
@@ -4141,11 +4316,43 @@ absl::Status FunctionConverter::DefineProcDefChannelOrArray(
   if (bound_channel_or_array.has_value()) {
     channel_or_array = *bound_channel_or_array;
   } else {
+    const bool is_member = definer->kind() == AstNodeKind::kStructMember;
+    const ChannelManager& channel_manager =
+        current_type_info_->channel_manager();
+    // A name given to an element of a member array that `proc_def` doesn't
+    // bind names that element's port. The other elements keep their default
+    // names.
+    absl::flat_hash_map<std::string, std::string> element_port_names;
+    if (is_member && value.IsChannelArray()) {
+      std::vector<std::pair<InterpValue, std::string>> elements;
+      AppendChannelArrayLeavesWithSuffixes(value, /*suffix=*/"", elements);
+      for (const auto& [element, suffix] : elements) {
+        auto it = element_channel_names_.find(GetChannelOrArrayId(element));
+        if (it == element_channel_names_.end()) {
+          continue;
+        }
+        XLS_ASSIGN_OR_RETURN(std::string base_channel_name,
+                             channel_scope_->CreateUniqueBaseChannelName(
+                                 it->second.name, /*is_reserved_name=*/true));
+        element_port_names.emplace(suffix, std::move(base_channel_name));
+      }
+    }
+    // A name given to a member that `proc_def` doesn't bind names its port.
+    // Its name was reserved up front in `InitProcDefChannels`.
+    const absl::optional_ref<const IoObjectName> port_name =
+        is_member && !value.IsChannelArray()
+            ? channel_manager.GetName(proc_def, value)
+            : std::nullopt;
     XLS_ASSIGN_OR_RETURN(
         channel_or_array,
         channel_scope_->DefineBoundaryChannelOrArray(
             param_or_member, current_type_info_,
-            /* channel_config= */ std::nullopt, strictness, flow_control));
+            ChannelOptions{.strictness = strictness,
+                           .flow_control = flow_control},
+            port_name.has_value()
+                ? std::optional<std::string_view>(port_name->name)
+                : std::nullopt,
+            element_port_names));
   }
   SetNodeToChannelOrArray(node, channel_or_array);
 
@@ -4214,14 +4421,15 @@ FunctionConverter::DefineBoundProcDefMember(const ProcDef* proc_def,
     return channel;
   }
 
-  // Normally none of the elements have channels yet, so the array is made the
-  // same way as for a `chan<T>[N]` declaration.
-  const bool any_defined =
+  // Normally none of the elements have channels or names yet, so the array is
+  // made the same way as for a `chan<T>[N]` declaration.
+  const bool any_defined_or_named =
       absl::c_any_of(channel_refs, [&](const InterpValue& channel_ref) {
-        return channel_or_array_id_to_object_.contains(
-            GetChannelOrArrayId(channel_ref));
+        const int64_t id = GetChannelOrArrayId(channel_ref);
+        return channel_or_array_id_to_object_.contains(id) ||
+               element_channel_names_.contains(id);
       });
-  if (!any_defined) {
+  if (!any_defined_or_named) {
     XLS_ASSIGN_OR_RETURN(ChannelArray * array,
                          channel_scope_->DefineImplicitChannelArray(member));
     std::vector<ChannelRef> channels = array->channels();
@@ -4260,6 +4468,51 @@ absl::Status FunctionConverter::InitProcDefChannels(
   proc_def_channel_scope_->EnterFunctionContext(current_type_info_,
                                                 GetParametricEnv());
   channel_scope_ = proc_def_channel_scope_.get();
+
+  // Reserve all explicit `set_name` names (both bound channels and own ports)
+  // before defining any channels so collision checks are independent of member
+  // or `spawn()` order and unnamed channels never claim a reserved name.
+  absl::flat_hash_set<std::pair<int64_t, std::string_view>>
+      reserved_shared_array_names;
+  auto reserve_name =
+      [&](const IoObjectName& name,
+          const ElementChannelName* element_name) -> absl::Status {
+    if (element_name != nullptr &&
+        element_name->shared_by_array_id.has_value() &&
+        reserved_shared_array_names
+            .emplace(*element_name->shared_by_array_id, name.name)
+            .second) {
+      XLS_RETURN_IF_ERROR(
+          channel_scope_->ReserveSetName(name.name, name.origin, proc_def));
+    }
+    std::string_view final_name = element_name != nullptr
+                                      ? std::string_view(element_name->name)
+                                      : std::string_view(name.name);
+    return channel_scope_->ReserveSetName(final_name, name.origin, proc_def);
+  };
+  const ChannelManager& channel_manager = current_type_info_->channel_manager();
+  for (const ImplicitChannelDecl* decl :
+       channel_manager.GetNamedImplicitChannelDecls(proc_def)) {
+    XLS_RETURN_IF_ERROR(
+        reserve_name(*decl->name, FindElementChannelName(*decl)));
+  }
+  for (const InterpValue& initializer : canonical_initializer.members()) {
+    for (const InterpValue& element : GetLeafChannelReferences(initializer)) {
+      if (channel_manager.GetImplicitChannelDecl(proc_def, element)
+              .has_value()) {
+        continue;
+      }
+      absl::optional_ref<const IoObjectName> port_name =
+          channel_manager.GetName(proc_def, element);
+      if (!port_name.has_value()) {
+        continue;
+      }
+      auto it = element_channel_names_.find(GetChannelOrArrayId(element));
+      XLS_RETURN_IF_ERROR(reserve_name(
+          *port_name,
+          it != element_channel_names_.end() ? &it->second : nullptr));
+    }
+  }
 
   XLS_ASSIGN_OR_RETURN(const Type* type,
                        current_type_info_->GetItemOrError(proc_def));
@@ -4451,6 +4704,18 @@ absl::Status FunctionConverter::AddProcDefIoObjectArgs(
                              proc_def->identifier()),
             file_table());
       }
+      // Only the proc that creates a channel can name it.
+      if (absl::optional_ref<const IoObjectName> parent_name =
+              constructor_ti->channel_manager().GetName(
+                  proc_def, external_channel_refs[i]);
+          parent_name.has_value()) {
+        return IrConversionErrorStatus(
+            parent_name->origin->span(),
+            absl::Substitute("`$0` binds `$1` itself, so `$2` can't name it.",
+                             callee->identifier(), member->name(),
+                             proc_def->identifier()),
+            file_table());
+      }
       continue;
     }
     if (std::optional<const ForwardedChannel*> forwarded =
@@ -4601,13 +4866,16 @@ absl::Status FunctionConverter::ConvertProcDef(
   proc_data_->id_to_members[proc_id] = {};
 
   XLS_RETURN_IF_ERROR(InitProcDefBuilder(proc_def, env));
+  // Array element names depend on whether sibling elements share the same
+  // `set_name`, so precompute them before creating channels.
+  XLS_ASSIGN_OR_RETURN(std::vector<InterpValue> spawnees,
+                       constructor_ti->GetProcDefSpawnsFrom(proc_def));
+  ComputeElementChannelNames(proc_def, canonical_initializer, spawnees);
   XLS_RETURN_IF_ERROR(
       InitProcDefChannels(proc_def, canonical_initializer, constructor_ti));
   XLS_RETURN_IF_ERROR(
       InitProcDefStateElements(proc_def, canonical_initializer));
 
-  XLS_ASSIGN_OR_RETURN(std::vector<InterpValue> spawnees,
-                       constructor_ti->GetProcDefSpawnsFrom(proc_def));
   for (const InterpValue& spawnee : spawnees) {
     XLS_ASSIGN_OR_RETURN(
         ProcInitializerWithTypeInfo canonical_initializer,
@@ -4978,7 +5246,14 @@ absl::Status FunctionConverter::HandleColonRef(const ColonRef* node) {
   // Implementation note: ColonRef "invocations" are handled in Invocation (by
   // resolving the mangled callee name, which should have been IR converted in
   // dependency order).
-  if (std::optional<ImportSubject> import = node->ResolveImportSubject()) {
+  std::optional<ImportSubject> import = node->ResolveImportSubject();
+  // A `use` of a member (e.g. an enum) is not a module subject.
+  if (import.has_value() && std::holds_alternative<UseTreeEntry*>(*import) &&
+      !import_data_->GetUseImportedModuleInfo(std::get<UseTreeEntry*>(*import))
+           .has_value()) {
+    import.reset();
+  }
+  if (import.has_value()) {
     VLOG(6) << "ColonRef @ " << node->span().ToString(file_table())
             << " was import subject; import: "
             << ToAstNode(import.value())->ToString();
@@ -4993,7 +5268,8 @@ absl::Status FunctionConverter::HandleColonRef(const ColonRef* node) {
     // constants transitively so we can visit all dependees.
     XLS_ASSIGN_OR_RETURN(
         std::vector<ConstantDef*> constant_deps,
-        GetConstantDepFreevars(constant_def, *imported->type_info));
+        GetConstantDepFreevars(constant_def, *imported->type_info,
+                               *import_data_));
     for (ConstantDef* dep : constant_deps) {
       XLS_RETURN_IF_ERROR(Visit(dep));
     }
@@ -5873,6 +6149,19 @@ FunctionConverter::DerefStructOrEnum(TypeDefinition node) {
     return std::get<ProcDef*>(node);
   }
 
+  if (std::holds_alternative<UseTreeEntry*>(node)) {
+    auto* use_tree_entry = std::get<UseTreeEntry*>(node);
+    std::optional<NameDef*> leaf = use_tree_entry->GetLeafNameDef();
+    XLS_RET_CHECK(leaf.has_value());
+    XLS_ASSIGN_OR_RETURN(
+        const ImportedInfo* info,
+        current_type_info_->GetImportedOrError(use_tree_entry));
+    ScopedTypeInfoSwap stis(this, info->type_info);
+    XLS_ASSIGN_OR_RETURN(TypeDefinition td, info->module->GetTypeDefinition(
+                                                (*leaf)->identifier()));
+    return DerefStructOrEnum(td);
+  }
+
   XLS_RET_CHECK(std::holds_alternative<ColonRef*>(node));
   auto* colon_ref = std::get<ColonRef*>(node);
   std::optional<ImportSubject> import = colon_ref->ResolveImportSubject();
@@ -5935,7 +6224,11 @@ absl::StatusOr<xls::Type*> FunctionConverter::ResolveTypeToIr(
 
 absl::StatusOr<std::optional<ConstantDef*>> TryResolveConstantDef(
     std::string_view identifier, UseTreeEntry* use_tree_entry,
-    TypeInfo& type_info) {
+    TypeInfo& type_info, const ImportData& import_data) {
+  // `use foo;` names the whole module, not a constant within it.
+  if (import_data.GetUseImportedModuleInfo(use_tree_entry).has_value()) {
+    return std::nullopt;
+  }
   XLS_ASSIGN_OR_RETURN(ImportedInfo * info,
                        type_info.GetImportedOrError(use_tree_entry));
   std::optional<ModuleMember*> member =
@@ -5951,7 +6244,7 @@ absl::StatusOr<std::optional<ConstantDef*>> TryResolveConstantDef(
 }
 
 absl::StatusOr<std::vector<ConstantDef*>> GetConstantDepFreevars(
-    AstNode* node, TypeInfo& type_info) {
+    AstNode* node, TypeInfo& type_info, const ImportData& import_data) {
   Span span = node->GetSpan().value();
   FreeVariables free_variables = GetFreeVariablesByPos(node, &span.start());
   std::vector<std::pair<std::string, AnyNameDef>> freevars =
@@ -5971,26 +6264,28 @@ absl::StatusOr<std::vector<ConstantDef*>> GetConstantDepFreevars(
 
     AstNode* definer = name_def->definer();
     if (auto* use_tree_entry = dynamic_cast<UseTreeEntry*>(definer)) {
-      XLS_ASSIGN_OR_RETURN(
-          std::optional<ConstantDef*> constant_def,
-          TryResolveConstantDef(identifier, use_tree_entry, type_info));
+      XLS_ASSIGN_OR_RETURN(std::optional<ConstantDef*> constant_def,
+                           TryResolveConstantDef(identifier, use_tree_entry,
+                                                 type_info, import_data));
       if (constant_def.has_value()) {
-        XLS_ASSIGN_OR_RETURN(
-            auto sub_deps,
-            GetConstantDepFreevars(constant_def.value(), type_info));
+        XLS_ASSIGN_OR_RETURN(auto sub_deps,
+                             GetConstantDepFreevars(constant_def.value(),
+                                                    type_info, import_data));
         constant_deps.insert(constant_deps.end(), sub_deps.begin(),
                              sub_deps.end());
         constant_deps.push_back(constant_def.value());
       }
     } else if (auto* constant_def = dynamic_cast<ConstantDef*>(definer)) {
-      XLS_ASSIGN_OR_RETURN(auto sub_deps,
-                           GetConstantDepFreevars(constant_def, type_info));
+      XLS_ASSIGN_OR_RETURN(
+          auto sub_deps,
+          GetConstantDepFreevars(constant_def, type_info, import_data));
       constant_deps.insert(constant_deps.end(), sub_deps.begin(),
                            sub_deps.end());
       constant_deps.push_back(constant_def);
     } else if (auto* enum_def = dynamic_cast<EnumDef*>(definer)) {
-      XLS_ASSIGN_OR_RETURN(auto sub_deps,
-                           GetConstantDepFreevars(enum_def, type_info));
+      XLS_ASSIGN_OR_RETURN(
+          auto sub_deps,
+          GetConstantDepFreevars(enum_def, type_info, import_data));
       constant_deps.insert(constant_deps.end(), sub_deps.begin(),
                            sub_deps.end());
     } else {

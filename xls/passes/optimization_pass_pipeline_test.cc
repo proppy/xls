@@ -32,6 +32,7 @@
 #include "xls/common/status/status_macros.h"
 #include "xls/examples/sample_packages.h"
 #include "xls/fuzzer/ir_fuzzer/ir_fuzz_domain.h"
+#include "xls/fuzzer/ir_fuzzer/ir_fuzz_test_library.h"
 #include "xls/ir/bits.h"
 #include "xls/ir/channel.h"
 #include "xls/ir/function.h"
@@ -127,6 +128,20 @@ class OptimizationPipelineTest : public IrTestBase {
               SBits(value, 8));
   }
 };
+
+TEST_F(OptimizationPipelineTest, ZeroWidthSliceOfSum) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue a = fb.Param("a", p->GetBitsType(8));
+  BValue b = fb.Param("b", p->GetBitsType(8));
+  fb.BitSlice(fb.Add(a, b), /*start=*/0, /*width=*/0);
+  XLS_ASSERT_OK(fb.SetAsTop());
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+
+  ScopedVerifyEquivalence sve(f, kProverTimeout);
+  ASSERT_THAT(Run(p.get()), IsOkAndHolds(true));
+  EXPECT_THAT(f->return_value(), m::Literal(UBits(0, 0)));
+}
 
 TEST_F(OptimizationPipelineTest, IdentityRemoval) {
   auto p = CreatePackage();
@@ -482,6 +497,18 @@ void DefaultPipelineFinishes(std::shared_ptr<Package> package) {
 }
 
 FUZZ_TEST(IrFuzzTest, DefaultPipelineFinishes).WithDomains(IrFuzzDomain());
+
+void DefaultPipelinePreservesOutputs(
+    FuzzPackageWithArgs fuzz_package_with_args) {
+  std::unique_ptr<OptimizationCompoundPass> pipeline =
+      CreateOptimizationPassPipeline();
+  OptimizationPassOptions options;
+  options.bisect_limit = kMaxPassCount;
+  OptimizationPassChangesOutputs(std::move(fuzz_package_with_args), *pipeline,
+                                 options);
+}
+FUZZ_TEST(IrFuzzTest, DefaultPipelinePreservesOutputs)
+    .WithDomains(IrFuzzDomainWithArgs(/*arg_set_count=*/10));
 
 TEST_F(OptimizationPipelineTest, ArrayUpdateOptimizationsConverge) {
   auto p = CreatePackage();

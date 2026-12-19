@@ -12,16 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <filesystem>
+#include <memory>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status_matchers.h"
 #include "xls/common/status/matchers.h"
 #include "xls/dslx/create_import_data.h"
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/type_system/typecheck_test_utils.h"
 #include "xls/dslx/type_system_v2/matchers.h"
+#include "xls/dslx/virtualizable_file_system.h"
 
 namespace xls::dslx {
 namespace {
@@ -2215,6 +2221,26 @@ const_assert!(s32::MAX == 2147483647);
 )"));
 }
 
+TEST(TypecheckV2Test, UseImportedBuiltinTypeAliasMember) {
+  constexpr std::string_view kImported = R"(
+pub type MyU8 = u8;
+)";
+  constexpr std::string_view kProgram = R"(#![feature(use_syntax)]
+use imported::MyU8;
+
+const X = MyU8::MAX;
+const_assert!(X == u8::MAX);
+)";
+
+  absl::flat_hash_map<std::filesystem::path, std::string> files = {
+      {std::filesystem::path("/imported.x"), std::string(kImported)},
+      {std::filesystem::path("/fake_main_path.x"), std::string(kProgram)},
+  };
+  ImportData import_data = CreateImportDataForTest(
+      std::make_unique<FakeFilesystem>(std::move(files), "/"));
+  XLS_EXPECT_OK(TypecheckV2(kProgram, "fake_main_path", &import_data).status());
+}
+
 TEST(TypecheckV2Test, ZeroAttribute) {
   XLS_EXPECT_OK(TypecheckV2(R"(
 const_assert!(u8::ZERO == 0);
@@ -2222,6 +2248,59 @@ const_assert!(u32::ZERO == 0);
 const_assert!(s8::ZERO == 0);
 const_assert!(s32::ZERO == 0);
 )"));
+}
+
+TEST(TypecheckV2Test, ChannelConfigFromExplicitEnums) {
+  EXPECT_THAT(R"(
+#![feature(io_objects)]
+const C = ChannelConfig {
+  fifo_depth: u32:4,
+  bypass: true,
+  register_push_outputs: true,
+  register_pop_outputs: false,
+  strictness: ChannelStrictness::TOTAL_ORDER,
+  flow_control: FlowControl::READY_VALID,
+};
+)",
+              TypecheckSucceeds(HasNodeWithType(
+                  "C",
+                  "ChannelConfig { fifo_depth: uN[32], bypass: uN[1], "
+                  "register_push_outputs: uN[1], register_pop_outputs: uN[1], "
+                  "strictness: ChannelStrictness, flow_control: FlowControl "
+                  "}")));
+}
+
+TEST(TypecheckV2Test, ChannelConfigNew) {
+  EXPECT_THAT(
+      R"(
+#![feature(io_objects)]
+const C = ChannelConfig::new(4);
+const C0 = ChannelConfig::new(0);
+const C2 = ChannelConfig { bypass: false, ..ChannelConfig::new(4) };
+const_assert!(C.fifo_depth == u32:4);
+const_assert!(C.bypass);
+const_assert!(C.register_push_outputs);
+const_assert!(!C.register_pop_outputs);
+const_assert!(C.strictness == ChannelStrictness::PROVEN_MUTUALLY_EXCLUSIVE);
+const_assert!(C.flow_control == FlowControl::READY_VALID);
+const_assert!(!C0.register_push_outputs);
+const_assert!(!C2.bypass);
+
+fn make(depth: u32) -> ChannelConfig {
+  ChannelConfig::new(depth)
+}
+)",
+      TypecheckSucceeds(AllOf(
+          HasNodeWithType("C",
+                          "ChannelConfig { fifo_depth: uN[32], bypass: uN[1], "
+                          "register_push_outputs: uN[1], register_pop_outputs: "
+                          "uN[1], strictness: ChannelStrictness, flow_control: "
+                          "FlowControl }"),
+          HasNodeWithType("C2",
+                          "ChannelConfig { fifo_depth: uN[32], bypass: uN[1], "
+                          "register_push_outputs: uN[1], register_pop_outputs: "
+                          "uN[1], strictness: ChannelStrictness, flow_control: "
+                          "FlowControl }"))));
 }
 
 }  // namespace

@@ -44,6 +44,7 @@
 #include "xls/ir/block.h"
 #include "xls/ir/channel.h"
 #include "xls/ir/channel_ops.h"
+#include "xls/ir/fileno.h"
 #include "xls/ir/function.h"
 #include "xls/ir/function_builder.h"
 #include "xls/ir/fuzz_type_domain.h"
@@ -1182,6 +1183,171 @@ FUZZ_TEST(NodeUtilFuzzTest, RemoveRestoreKnownBits)
         },
         TypeDomain(/*max_bit_count=*/10, /*max_elements=*/5)));
 
+TEST_F(NodeUtilTest, OverlayBitsScalarDefaultOnes) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  const Bits mask = UBits(0b10110010, 8);
+  XLS_ASSERT_OK_AND_ASSIGN(Node * overlaid, OverlayBits(mask, x.node()));
+  EXPECT_THAT(
+      overlaid,
+      m::Concat(m::Literal(UBits(0b1, 1)), m::BitSlice(x.node(), 6, 1),
+                m::Literal(UBits(0b11, 2)), m::BitSlice(x.node(), 2, 2),
+                m::Literal(UBits(0b1, 1)), m::BitSlice(x.node(), 0, 1)));
+  BValue expected = fb.Or(x, fb.Literal(mask));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(fb.Eq(
+                                             BValue(overlaid, &fb), expected)));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto solver_result,
+      solvers::TryProve(f, f->return_value(),
+                        solvers::Predicate::NotEqualToZero(),
+                        solvers::SolverLimit{}));
+  EXPECT_THAT(solver_result, solvers::IsProvenTrue());
+}
+
+TEST_F(NodeUtilTest, OverlayBitsScalarDynamicBit) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(6));
+  BValue bit = fb.Param("bit", p->GetBitsType(1));
+  const Bits mask = UBits(0b110010, 6);
+  XLS_ASSERT_OK_AND_ASSIGN(Node * overlaid,
+                           OverlayBits(mask, x.node(), bit.node()));
+  EXPECT_THAT(overlaid,
+              m::Concat(bit.node(), bit.node(), m::BitSlice(x.node(), 2, 2),
+                        bit.node(), m::BitSlice(x.node(), 0, 1)));
+  BValue expected =
+      fb.Or(fb.And(x, fb.Literal(bits_ops::Not(mask))),
+            fb.Select(bit, {fb.Literal(UBits(0, 6)), fb.Literal(mask)}));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.BuildWithReturnValue(fb.Eq(
+                                             BValue(overlaid, &fb), expected)));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto solver_result,
+      solvers::TryProve(f, f->return_value(),
+                        solvers::Predicate::NotEqualToZero(),
+                        solvers::SolverLimit{}));
+  EXPECT_THAT(solver_result, solvers::IsProvenTrue());
+}
+
+TEST_F(NodeUtilTest, OverlayBitsEdgeCases) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x0 = fb.Param("x0", p->GetBitsType(0));
+  BValue x4 = fb.Param("x4", p->GetBitsType(4));
+  BValue x1 = fb.Param("x1", p->GetBitsType(1));
+  BValue bit = fb.Param("bit", p->GetBitsType(1));
+  BValue tup = fb.Tuple({x4, x1});
+
+  // Zero-width bits returns `on` unchanged.
+  XLS_ASSERT_OK_AND_ASSIGN(Node * zero_width,
+                           OverlayBits(Bits(), x0.node(), bit.node()));
+  EXPECT_EQ(zero_width, x0.node());
+
+  // All-zero mask returns `on` unchanged (both scalar and LeafTypeTree).
+  XLS_ASSERT_OK_AND_ASSIGN(Node * noop,
+                           OverlayBits(UBits(0, 4), x4.node(), bit.node()));
+  EXPECT_EQ(noop, x4.node());
+  LeafTypeTree<Bits> zero_tree(tup.GetType(), {UBits(0, 4), UBits(0, 1)});
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Node * noop_tree,
+      OverlayBits(zero_tree.AsView(), tup.node(), bit.node()));
+  EXPECT_EQ(noop_tree, tup.node());
+
+  // 1-bit all-ones with dynamic bit returns `overlay_bit` directly.
+  XLS_ASSERT_OK_AND_ASSIGN(Node * single,
+                           OverlayBits(UBits(1, 1), x1.node(), bit.node()));
+  EXPECT_EQ(single, bit.node());
+
+  // Multi-bit all-ones with dynamic bit concats copies of `overlay_bit`.
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Node * all_dyn, OverlayBits(UBits(0b1111, 4), x4.node(), bit.node()));
+  EXPECT_THAT(all_dyn,
+              m::Concat(bit.node(), bit.node(), bit.node(), bit.node()));
+
+  // Multi-bit all-ones with default nullopt returns literal all-ones.
+  XLS_ASSERT_OK_AND_ASSIGN(Node * all_ones,
+                           OverlayBits(UBits(0b1111, 4), x4.node()));
+  EXPECT_THAT(all_ones, m::Literal(UBits(0b1111, 4)));
+
+  // Token leaves (0-bit mask) pass through untouched in composite types.
+  BValue tok = fb.Param("tok", p->GetTokenType());
+  BValue tok_tup = fb.Tuple({tok, x4});
+  LeafTypeTree<Bits> tok_mask(tok_tup.GetType(), {Bits(), UBits(0b1010, 4)});
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Node * tok_overlaid,
+      OverlayBits(tok_mask.AsView(), tok_tup.node(), bit.node()));
+  EXPECT_EQ(tok_overlaid->GetType(), tok_tup.GetType());
+
+  XLS_ASSERT_OK(fb.BuildWithReturnValue(
+                      fb.Tuple({BValue(zero_width, &fb), BValue(noop, &fb),
+                                BValue(noop_tree, &fb), BValue(single, &fb),
+                                BValue(all_dyn, &fb), BValue(all_ones, &fb),
+                                BValue(tok_overlaid, &fb)}))
+                    .status());
+}
+
+TEST_F(NodeUtilTest, OverlayBitsLeafTypeTreeComposite) {
+  auto p = CreatePackage();
+  Type* ty =
+      p->GetTupleType({p->GetBitsType(4), p->GetArrayType(2, p->GetBitsType(3)),
+                       p->GetTupleType({})});
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", ty);
+  BValue bit = fb.Param("bit", p->GetBitsType(1));
+  const Bits m0 = UBits(0b1001, 4);
+  LeafTypeTree<Bits> mask(ty, {m0, UBits(0b000, 3), UBits(0b111, 3)});
+  XLS_ASSERT_OK_AND_ASSIGN(Node * overlaid,
+                           OverlayBits(mask.AsView(), x.node(), bit.node()));
+  EXPECT_EQ(overlaid->GetType(), ty);
+
+  BValue ov(overlaid, &fb);
+  BValue x0 = fb.TupleIndex(x, 0);
+  BValue x1 = fb.TupleIndex(x, 1);
+  BValue x1_0 = fb.ArrayIndex(x1, {fb.Literal(UBits(0, 1))});
+  BValue ov0 = fb.TupleIndex(ov, 0);
+  BValue ov1 = fb.TupleIndex(ov, 1);
+  BValue ov1_0 = fb.ArrayIndex(ov1, {fb.Literal(UBits(0, 1))});
+  BValue ov1_1 = fb.ArrayIndex(ov1, {fb.Literal(UBits(1, 1))});
+
+  BValue eq0 = fb.Eq(
+      ov0, fb.Or(fb.And(x0, fb.Literal(bits_ops::Not(m0))),
+                 fb.Select(bit, {fb.Literal(UBits(0, 4)), fb.Literal(m0)})));
+  BValue eq1_0 = fb.Eq(ov1_0, x1_0);
+  BValue eq1_1 = fb.Eq(ov1_1, fb.Select(bit, {fb.Literal(UBits(0, 3)),
+                                              fb.Literal(UBits(0b111, 3))}));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Function * f, fb.BuildWithReturnValue(fb.And({eq0, eq1_0, eq1_1})));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto solver_result,
+      solvers::TryProve(f, f->return_value(),
+                        solvers::Predicate::NotEqualToZero(),
+                        solvers::SolverLimit{}));
+  EXPECT_THAT(solver_result, solvers::IsProvenTrue());
+}
+
+TEST_F(NodeUtilTest, OverlayBitsValidationErrors) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(4));
+  BValue wide_bit = fb.Param("wide_bit", p->GetBitsType(2));
+  FunctionBuilder other_fb("other", p.get());
+  BValue other_bit = other_fb.Param("other_bit", p->GetBitsType(1));
+  EXPECT_THAT(OverlayBits(UBits(0b11, 2), x.node()),
+              StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(OverlayBits(UBits(0b1010, 4), x.node(), wide_bit.node()),
+              StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(OverlayBits(UBits(0b1010, 4), x.node(), other_bit.node()),
+              StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(OverlayBits(UBits(0b1010, 4), nullptr),
+              StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(
+      OverlayBits(UBits(0b1010, 4), x.node(), std::optional<Node*>(nullptr)),
+      StatusIs(absl::StatusCode::kInternal));
+  LeafTypeTree<Bits> wrong_type_mask(p->GetBitsType(2), {UBits(0b11, 2)});
+  EXPECT_THAT(OverlayBits(wrong_type_mask.AsView(), x.node()),
+              StatusIs(absl::StatusCode::kInternal));
+}
+
 TEST_F(NodeUtilTest, GenericSelectSelect) {
   auto p = CreatePackage();
   FunctionBuilder fb(TestName(), p.get());
@@ -1634,6 +1800,165 @@ TEST_F(NodeUtilTest, RegisterOrNodeName) {
   EXPECT_FALSE(unnamed_add.node()->HasAssignedName());
   EXPECT_EQ(RegisterOrNodeName(unnamed_add.node()),
             unnamed_add.node()->GetName());
+}
+
+TEST_F(NodeUtilTest, AreSameNodeOrLiteral) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue y = fb.Param("y", p->GetBitsType(8));
+  BValue lit5_a = fb.Literal(UBits(5, 8));
+  BValue lit5_b = fb.Literal(UBits(5, 8));
+  BValue lit6 = fb.Literal(UBits(6, 8));
+  XLS_ASSERT_OK(fb.Build().status());
+
+  EXPECT_TRUE(AreSameNodeOrLiteral(x.node(), x.node()));
+  EXPECT_FALSE(AreSameNodeOrLiteral(x.node(), y.node()));
+  EXPECT_TRUE(AreSameNodeOrLiteral(lit5_a.node(), lit5_b.node()));
+  EXPECT_FALSE(AreSameNodeOrLiteral(lit5_a.node(), lit6.node()));
+}
+
+TEST_F(NodeUtilTest, AreComplementaryPredicates) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue a = fb.Param("a", p->GetBitsType(1));
+  BValue b = fb.Param("b", p->GetBitsType(1));
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue y = fb.Param("y", p->GetBitsType(8));
+  BValue lit5_a = fb.Literal(UBits(5, 8));
+  BValue lit5_b = fb.Literal(UBits(5, 8));
+  BValue lit6 = fb.Literal(UBits(6, 8));
+  BValue not_a = fb.Not(a);
+  BValue not_x = fb.Not(x);
+  BValue eq_xy = fb.Eq(x, y);
+  BValue ne_xy = fb.Ne(x, y);
+  BValue ne_yx = fb.Ne(y, x);
+  BValue eq_x5 = fb.Eq(x, lit5_a);
+  BValue ne_5x = fb.Ne(lit5_b, x);
+  BValue ne_x6 = fb.Ne(x, lit6);
+  BValue not_eq_xy = fb.Not(eq_xy);
+  BValue and_ab = fb.And(a, b);
+  BValue nand_ba = fb.Nand(b, a);
+  BValue or_ab = fb.Or(a, b);
+  BValue nor_ba = fb.Nor(b, a);
+  BValue xor_ab = fb.Xor(a, b);
+  BValue not_xor_ba = fb.Not(fb.Xor(b, a));
+  BValue add_ab = fb.Add(a, b);
+  BValue not_add_ba = fb.Not(fb.Add(b, a));
+  BValue ult_xy = fb.ULt(x, y);
+  BValue uge_xy = fb.UGe(x, y);
+  BValue ugt_xy = fb.UGt(x, y);
+  BValue ule_xy = fb.ULe(x, y);
+  BValue uge_yx = fb.UGe(y, x);
+  BValue ule_yx = fb.ULe(y, x);
+  BValue not_ugt_yx = fb.Not(fb.UGt(y, x));
+  BValue not_ule_yx = fb.Not(ule_yx);
+  BValue ult_x5 = fb.ULt(x, lit5_a);
+  BValue ule_5x = fb.ULe(lit5_b, x);
+  BValue slt_xy = fb.SLt(x, y);
+  BValue sge_xy = fb.SGe(x, y);
+  BValue sgt_xy = fb.SGt(x, y);
+  BValue sle_xy = fb.SLe(x, y);
+  BValue sge_yx = fb.SGe(y, x);
+  BValue sle_yx = fb.SLe(y, x);
+  XLS_ASSERT_OK(fb.Build().status());
+
+  EXPECT_TRUE(AreComplementaryPredicates(a.node(), not_a.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(not_a.node(), a.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(b.node(), not_a.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(x.node(), not_x.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(eq_xy.node(), ne_xy.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(ne_yx.node(), eq_xy.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(eq_x5.node(), ne_5x.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(eq_x5.node(), ne_x6.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(eq_xy.node(), not_eq_xy.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(ne_yx.node(), not_eq_xy.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(and_ab.node(), nand_ba.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(or_ab.node(), nor_ba.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(and_ab.node(), nor_ba.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(xor_ab.node(), not_xor_ba.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(add_ab.node(), not_add_ba.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(ult_xy.node(), uge_xy.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(ult_xy.node(), ule_yx.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(ugt_xy.node(), ule_xy.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(ugt_xy.node(), uge_yx.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(ult_xy.node(), not_ugt_yx.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(ult_xy.node(), not_ule_yx.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(ult_xy.node(), ugt_xy.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(ult_xy.node(), uge_yx.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(ult_x5.node(), ule_5x.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(slt_xy.node(), sge_xy.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(slt_xy.node(), sle_yx.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(sgt_xy.node(), sle_xy.node()));
+  EXPECT_TRUE(AreComplementaryPredicates(sgt_xy.node(), sge_yx.node()));
+  EXPECT_FALSE(AreComplementaryPredicates(ult_xy.node(), sge_xy.node()));
+}
+
+TEST_F(NodeUtilTest, HasComplementaryPredicates) {
+  auto p = CreatePackage();
+  FunctionBuilder fb(TestName(), p.get());
+  BValue a = fb.Param("a", p->GetBitsType(1));
+  BValue b = fb.Param("b", p->GetBitsType(1));
+  BValue x = fb.Param("x", p->GetBitsType(8));
+  BValue y = fb.Param("y", p->GetBitsType(8));
+  BValue not_a = fb.Not(a);
+  BValue eq_x5 = fb.Eq(x, fb.Literal(UBits(5, 8)));
+  BValue eq_5x = fb.Eq(fb.Literal(UBits(5, 8)), x);
+  BValue ne_5x = fb.Ne(fb.Literal(UBits(5, 8)), x);
+  BValue ne_x6 = fb.Ne(x, fb.Literal(UBits(6, 8)));
+  BValue and_ab = fb.And(a, b);
+  BValue nand_ba = fb.Nand(b, a);
+  BValue or_ab = fb.Or(a, b);
+  BValue nor_ba = fb.Nor(b, a);
+  BValue xor_ab = fb.Xor(a, b);
+  BValue not_xor_ba = fb.Not(fb.Xor(b, a));
+  BValue ult_x5 = fb.ULt(x, fb.Literal(UBits(5, 8)));
+  BValue ule_5x = fb.ULe(fb.Literal(UBits(5, 8)), x);
+  BValue ugt_xy = fb.UGt(x, y);
+  BValue sgt_xy = fb.SGt(x, y);
+  BValue sge_yx = fb.SGe(y, x);
+  BValue sge_xy = fb.SGe(x, y);
+  XLS_ASSERT_OK(fb.Build().status());
+
+  EXPECT_TRUE(HasComplementaryPredicates({b.node(), a.node(), not_a.node()}));
+  EXPECT_TRUE(HasComplementaryPredicates({not_a.node(), b.node(), a.node()}));
+  EXPECT_TRUE(
+      HasComplementaryPredicates({eq_x5.node(), b.node(), ne_5x.node()}));
+  EXPECT_TRUE(
+      HasComplementaryPredicates({ne_5x.node(), b.node(), eq_x5.node()}));
+  EXPECT_TRUE(
+      HasComplementaryPredicates({and_ab.node(), b.node(), nand_ba.node()}));
+  EXPECT_TRUE(
+      HasComplementaryPredicates({or_ab.node(), a.node(), nor_ba.node()}));
+  EXPECT_TRUE(
+      HasComplementaryPredicates({xor_ab.node(), a.node(), not_xor_ba.node()}));
+  EXPECT_TRUE(
+      HasComplementaryPredicates({ult_x5.node(), a.node(), ule_5x.node()}));
+  EXPECT_TRUE(
+      HasComplementaryPredicates({sgt_xy.node(), a.node(), sge_yx.node()}));
+  EXPECT_FALSE(HasComplementaryPredicates(
+      {a.node(), b.node(), eq_x5.node(), ne_x6.node(), and_ab.node(),
+       nor_ba.node(), xor_ab.node(), ult_x5.node(), ugt_xy.node(),
+       sge_xy.node()}));
+  // Duplicate identical or canonically equivalent predicates with the same
+  // polarity must not be treated as complementary.
+  EXPECT_FALSE(HasComplementaryPredicates({a.node(), a.node()}));
+  EXPECT_FALSE(HasComplementaryPredicates({eq_x5.node(), eq_5x.node()}));
+}
+
+TEST_F(NodeUtilTest, IsNoOpNext) {
+  auto p = CreatePackage();
+  ProcBuilder pb(TestName(), p.get());
+  BValue st_a = pb.ReadStateElement("st_a", Value(UBits(0, 8)));
+  BValue st_b = pb.ReadStateElement("st_b", Value(UBits(0, 8)));
+  BValue noop_next = pb.Next(st_a, st_a);
+  BValue cross_next = pb.Next(st_a, st_b);
+  BValue lit_next = pb.Next(st_b, pb.Literal(UBits(1, 8)));
+  XLS_ASSERT_OK(pb.Build().status());
+
+  EXPECT_TRUE(IsNoOpNext(noop_next.node()->As<Next>()));
+  EXPECT_FALSE(IsNoOpNext(cross_next.node()->As<Next>()));
+  EXPECT_FALSE(IsNoOpNext(lit_next.node()->As<Next>()));
 }
 
 }  // namespace

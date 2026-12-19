@@ -127,6 +127,12 @@ trait ToBits {
   fn to_bits(self) -> bits[bit_count<Self>()];
 }
 
+// Decodes fields in the same order as ToBits, most significant first. Nested structs must
+// provide from_bits, and every enum in the struct must cover all of its bit patterns.
+trait FromBits {
+  fn from_bits(x: bits[bit_count<Self>()]) -> Self;
+}
+
 // A proc with an impl derives this trait automatically. Calling spawn() adds the proc to the
 // network that begins with the top proc being compiled.
 trait Spawn {
@@ -157,10 +163,22 @@ enum FlowControl : u2 {
 
 // Configuration options for channels, read with `config()` and set with `set_config()` on a
 // `Source` or `Sink`.
+// LINT.IfChange(channel_config_fields)
 struct ChannelConfig {
   fifo_depth: u32,
+  bypass: bool,
+  register_push_outputs: bool,
+  register_pop_outputs: bool,
   strictness: ChannelStrictness,
   flow_control: FlowControl,
+}
+// LINT.ThenChange(
+//   ../bytecode/bytecode_emitter.cc:channel_config_fields,
+//   ../ir_convert/function_converter.cc:channel_config_fields,
+// )
+
+impl ChannelConfig {
+  fn new(depth: u32) -> ChannelConfig;
 }
 
 // Encapsulates the token and the result, if any, of a Source or Sink I/O operation (e.g. send or

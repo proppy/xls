@@ -31,6 +31,29 @@ package(
     licenses = ["notice"],  # Apache 2.0
 )
 
+# Optional runtime/diagnostics alwayslink deps for tool binaries (omitted under
+# wasm32).
+cc_library(
+    name = "empty_dep",
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "binary_stacktrace_deps",
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "binary_heap_profiler_deps",
+    visibility = ["//visibility:private"],
+)
+
+alias(
+    name = "binary_transport_deps",
+    actual = ":empty_dep",
+    visibility = ["//visibility:private"],
+)
+
 proto_library(
     name = "node_coverage_stats_proto",
     srcs = ["node_coverage_stats.proto"],
@@ -220,13 +243,13 @@ cc_binary(
         "//xls/jit:jit_buffer",
         "//xls/jit:jit_evaluator_options",
         "//xls/jit:observer",
+        "//xls/jit:type_buffer_metadata",
         "//xls/passes",
         "//xls/passes:optimization_pass",
         "//xls/passes:optimization_pass_pipeline",
         "//xls/passes:pass_base",
         "//xls/tests:testvector_cc_proto",
         "@abseil-cpp//absl/algorithm:container",
-        "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
@@ -238,11 +261,10 @@ cc_binary(
         "@abseil-cpp//absl/types:optional_ref",
         "@abseil-cpp//absl/types:span",
         "@llvm-project//llvm:CodeGen",
-        "@llvm-project//llvm:ExecutionEngine",
         "@llvm-project//llvm:IRReader",
-        "@llvm-project//llvm:Interpreter",  # buildcleaner:keep
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:UBAwareInterpreter",
         "@llvm-project//llvm:ir_headers",
         "@protobuf",
         "@riegeli//riegeli/base:initializer",
@@ -314,7 +336,32 @@ cc_library(
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_test(
+    name = "memory_models_test",
+    srcs = ["memory_models_test.cc"],
+    deps = [
+        ":memory_models",
+        "//xls/common:xls_gunit_main",
+        "//xls/common/status:matchers",
+        "//xls/interpreter:channel_queue",
+        "//xls/interpreter:interpreter_proc_runtime",
+        "//xls/interpreter:serial_proc_runtime",
+        "//xls/ir",
+        "//xls/ir:bits",
+        "//xls/ir:channel",
+        "//xls/ir:channel_ops",
+        "//xls/ir:function_builder",
+        "//xls/ir:ir_test_base",
+        "//xls/ir:ram_rewrite_cc_proto",
+        "//xls/ir:type",
+        "//xls/ir:value",
+        "@abseil-cpp//absl/status:statusor",
+        "@googletest//:gtest",
     ],
 )
 
@@ -473,6 +520,7 @@ cc_library(
         ":opt_flags_cc_proto",
         ":opt_flags_handler_registry",
         ":pass_pipeline_config",
+        ":scheduling_options_flags_cc_proto",
         "//xls/common/status:status_macros",
         "//xls/estimators/area_model:area_estimator",
         "//xls/estimators/area_model:area_estimators",
@@ -489,12 +537,38 @@ cc_library(
         "//xls/passes:pass_base",
         "//xls/passes:pass_metrics_cc_proto",
         "//xls/passes:pass_pipeline_cc_proto",
+        "//xls/scheduling:scheduling_options",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:optional_ref",
+    ],
+)
+
+cc_test(
+    name = "opt_test",
+    srcs = ["opt_test.cc"],
+    deps = [
+        ":opt",
+        ":opt_flags_cc_proto",
+        ":scheduling_options_flags_cc_proto",
+        "//xls/common:xls_gunit_main",
+        "//xls/common/status:matchers",
+        "//xls/common/status:status_macros",
+        "//xls/ir",
+        "//xls/ir:bits",
+        "//xls/ir:function_builder",
+        "//xls/passes:optimization_pass",
+        "//xls/passes:optimization_pass_registry",
+        "//xls/passes:pass_base",
+        "//xls/scheduling:io_constraint",
+        "//xls/scheduling:scheduling_options",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/status:statusor",
+        "@googletest//:gtest",
     ],
 )
 
@@ -630,6 +704,8 @@ cc_binary(
         ":opt_flags",
         ":opt_flags_cc_proto",
         ":pass_pipeline_config",
+        ":scheduling_options_flags",
+        ":scheduling_options_flags_cc_proto",
         "//xls/common:exit_status",
         "//xls/common:init_xls",
         "//xls/common/file:filesystem",
@@ -660,7 +736,13 @@ cc_binary(
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:optional_ref",
         "@protobuf",
-    ],
+    ] + select({
+        "@platforms//cpu:wasm32": [],
+        "//conditions:default": [
+            ":binary_heap_profiler_deps",
+            ":binary_stacktrace_deps",
+        ],
+    }),
 )
 
 py_test(
@@ -882,11 +964,16 @@ cc_test(
         ":scheduling_options_flags_cc_proto",
         "//xls/common:proto_test_utils",
         "//xls/common:xls_gunit_main",
+        "//xls/common/file:temp_file",
         "//xls/common/status:matchers",
         "//xls/scheduling:scheduling_options",
         "@abseil-cpp//absl/flags:commandlineflag",
         "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/flags:parse",
         "@abseil-cpp//absl/flags:reflection",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
         "@googletest//:gtest",
     ],
 )
@@ -1042,6 +1129,7 @@ cc_library(
         "//xls/codegen:verilog_line_map_cc_proto",
         "//xls/codegen:xls_metrics_cc_proto",
         "//xls/codegen/passes_ng:stage_conversion_pass_pipeline",
+        "//xls/codegen/vast",
         "//xls/codegen_v_1_5:block_conversion_pass",
         "//xls/codegen_v_1_5:codegen",
         "//xls/codegen_v_1_5:convert_to_block",
@@ -1075,6 +1163,7 @@ cc_test(
         ":codegen_flags_cc_proto",
         ":scheduling_options_flags_cc_proto",
         "//xls/codegen:codegen_options",
+        "//xls/codegen:codegen_result",
         "//xls/codegen_v_1_5:passes",
         "//xls/common:xls_gunit_main",
         "//xls/common/status:matchers",
@@ -1082,6 +1171,7 @@ cc_test(
         "//xls/ir",
         "//xls/ir:function_builder",
         "//xls/ir:ir_test_base",
+        "//xls/scheduling:scheduling_result",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/status:statusor",
@@ -1136,7 +1226,12 @@ cc_binary(
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings:str_format",
-    ],
+    ] + select({
+        "@platforms//cpu:wasm32": [],
+        "//conditions:default": [
+            ":binary_stacktrace_deps",
+        ],
+    }),
 )
 
 cc_binary(
@@ -1500,7 +1595,6 @@ cc_library(
         "//xls/estimators/delay_model:analyze_critical_path",
         "//xls/estimators/delay_model:delay_estimator",
         "//xls/estimators/delay_model:delay_info_cc_proto",
-        "//xls/fdo:grpc_synthesizer",
         "//xls/fdo:synthesized_delay_diff_utils",
         "//xls/fdo:synthesizer",
         "//xls/ir",
@@ -1514,13 +1608,19 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings:str_format",
-    ],
+    ] + select({
+        "@platforms//cpu:wasm32": [],
+        "//conditions:default": [
+            "//xls/fdo:grpc_synthesizer",
+        ],
+    }),
 )
 
 cc_binary(
     name = "delay_info_main",
     srcs = ["delay_info_main.cc"],
     deps = [
+        ":binary_transport_deps",
         ":delay_info_flags",
         ":delay_info_printer",
         "//xls/common:exit_status",
@@ -1528,11 +1628,15 @@ cc_binary(
         "//xls/common/status:status_macros",
         "//xls/dev_tools:tool_timeout",
         "//xls/estimators/delay_model/models",
-        "//xls/fdo:grpc_synthesizer",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings:str_format",
-    ],
+    ] + select({
+        "@platforms//cpu:wasm32": [],
+        "//conditions:default": [
+            "//xls/fdo:grpc_synthesizer",
+        ],
+    }),
 )
 
 cc_binary(

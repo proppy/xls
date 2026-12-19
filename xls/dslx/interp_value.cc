@@ -271,14 +271,20 @@ std::string InterpValue::ToStringInternal(bool humanize,
       return absl::StrFormat("%s:%v", enum_data.def->identifier(),
                              enum_data.value);
     }
-    case InterpValueTag::kFunction:
-      if (std::holds_alternative<Builtin>(GetFunctionOrDie())) {
+    case InterpValueTag::kFunction: {
+      FnData function = GetFunctionOrDie();
+      if (std::holds_alternative<Builtin>(function)) {
         return absl::StrCat(
             "builtin:", BuiltinToString(std::get<Builtin>(GetFunctionOrDie())));
       }
-      return absl::StrCat(
-          "function:",
-          std::get<UserFnData>(GetFunctionOrDie()).function->identifier());
+      UserFnData user_fn_data;
+      if (std::holds_alternative<CurriedFnData>(function)) {
+        user_fn_data = std::get<CurriedFnData>(function).user_fn_data;
+      } else {
+        user_fn_data = std::get<UserFnData>(function);
+      }
+      return absl::StrCat("function:", user_fn_data.function->identifier());
+    }
     case InterpValueTag::kToken:
       return absl::StrFormat("token:%p", GetTokenData().get());
     case InterpValueTag::kStateElementReference:
@@ -792,7 +798,12 @@ std::optional<InterpValue> InterpValue::Decrement() const {
 absl::StatusOr<InterpValue> InterpValue::IncrementZeroExtendIfOverflow() const {
   XLS_ASSIGN_OR_RETURN(Bits bits, GetBits());
   if (*this == MakeMaxValue(IsSigned(), bits.bit_count())) {
-    XLS_ASSIGN_OR_RETURN(InterpValue extended, ZeroExt(bits.bit_count() + 1));
+    int64_t new_bit_count = bits.bit_count() + 1;
+    if (IsSigned() && bits.bit_count() == 0) {
+      // Signed 0-bit values need 2 bits so +1 does not become -1 in s1.
+      new_bit_count = 2;
+    }
+    XLS_ASSIGN_OR_RETURN(InterpValue extended, ZeroExt(new_bit_count));
     XLS_ASSIGN_OR_RETURN(bits, extended.GetBits());
   }
   return InterpValue(tag_, bits_ops::Increment(bits));
