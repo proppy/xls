@@ -29,7 +29,11 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_split.h"
 #include "absl/types/optional_ref.h"
 #include "absl/types/span.h"
 #include "llvm/include/llvm/IR/DataLayout.h"
@@ -47,11 +51,13 @@
 #include "xls/ir/clone_package.h"
 #include "xls/ir/elaboration.h"
 #include "xls/ir/events.h"
+#include "xls/ir/function.h"
 #include "xls/ir/instantiation.h"
 #include "xls/ir/node.h"
 #include "xls/ir/nodes.h"
 #include "xls/ir/package.h"
 #include "xls/ir/register.h"
+#include "xls/ir/source_location.h"
 #include "xls/ir/type.h"
 #include "xls/ir/value.h"
 #include "xls/ir/value_utils.h"
@@ -72,6 +78,130 @@
 namespace xls {
 
 namespace {
+
+absl::StatusOr<Node*> BuildExternArg(
+    Block* block, Type* expected_type, std::string_view port_prefix,
+    const absl::flat_hash_map<std::string_view, Node*>& input_by_port) {
+  if (auto it = input_by_port.find(port_prefix); it != input_by_port.end()) {
+    Node* arg = it->second;
+    if (arg->GetType() != expected_type) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Extern instantiation input port `%s` has type %s, expected %s",
+          port_prefix, arg->GetType()->ToString(), expected_type->ToString()));
+    }
+    return arg;
+  }
+  if (expected_type->IsTuple()) {
+    TupleType* tuple_type = expected_type->AsTupleOrDie();
+    std::vector<Node*> elements;
+    elements.reserve(tuple_type->size());
+    for (int64_t i = 0; i < tuple_type->size(); ++i) {
+      XLS_ASSIGN_OR_RETURN(
+          Node * elem,
+          BuildExternArg(block, tuple_type->element_type(i),
+                         absl::StrCat(port_prefix, ".", i), input_by_port));
+      elements.push_back(elem);
+    }
+    return block->MakeNode<Tuple>(SourceInfo(), elements);
+  }
+  return absl::InvalidArgumentError(absl::StrFormat(
+      "Extern instantiation missing input port `%s`", port_prefix));
+}
+
+// Lowers `kind=extern` (FFI) instantiations on the top block to `invoke` calls
+// of their pure XLS IR fallback functions so BlockJit and AOT block compilation
+// can simulate FFI-containing blocks.
+class LowerExternInstantiationsPass : public verilog::CodegenPass {
+ public:
+  LowerExternInstantiationsPass()
+      : verilog::CodegenPass(
+            "lower_extern_instantiations",
+            "Lower extern FFI instantiations to invoke of fallback IR "
+            "functions") {}
+
+ protected:
+  absl::StatusOr<bool> RunInternal(
+      Package* package, const verilog::CodegenPassOptions& options,
+      PassResults* results, verilog::CodegenContext& context) const final {
+    Block* block = context.top_block();
+    std::vector<Instantiation*> instantiations(
+        block->GetInstantiations().begin(), block->GetInstantiations().end());
+    bool changed = false;
+    for (Instantiation* inst : instantiations) {
+      if (inst->kind() != InstantiationKind::kExtern) {
+        continue;
+      }
+      XLS_ASSIGN_OR_RETURN(ExternInstantiation * ext,
+                           inst->AsExternInstantiation());
+      // ClonePackage clones functions into `package` without remapping
+      // ExternInstantiation::function(), so resolve by name in `package`.
+      Function* target_fn = ext->function();
+      if (target_fn->package() != package) {
+        XLS_ASSIGN_OR_RETURN(target_fn,
+                             package->GetFunction(target_fn->name()));
+      }
+
+      absl::flat_hash_map<std::string_view, Node*> input_by_port;
+      for (InstantiationInput* in : block->GetInstantiationInputs(ext)) {
+        input_by_port[in->port_name()] = in->data();
+      }
+
+      std::vector<Node*> args;
+      args.reserve(target_fn->params().size());
+      for (Param* param : target_fn->params()) {
+        XLS_ASSIGN_OR_RETURN(
+            Node * arg, BuildExternArg(block, param->GetType(), param->name(),
+                                       input_by_port));
+        args.push_back(arg);
+      }
+
+      XLS_ASSIGN_OR_RETURN(
+          Node * invoke_node,
+          block->MakeNode<Invoke>(SourceInfo(), args, target_fn));
+
+      std::vector<InstantiationOutput*> outputs(
+          block->GetInstantiationOutputs(ext).begin(),
+          block->GetInstantiationOutputs(ext).end());
+      for (InstantiationOutput* out : outputs) {
+        std::string_view port_name = out->port_name();
+        Node* val = invoke_node;
+        if (port_name != "return") {
+          constexpr std::string_view kReturnPrefix = "return.";
+          if (!absl::StartsWith(port_name, kReturnPrefix)) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                "Extern instantiation `%s` output port `%s` must start with "
+                "`return`",
+                ext->name(), port_name));
+          }
+          std::string_view rest = port_name.substr(kReturnPrefix.size());
+          for (std::string_view idx_str : absl::StrSplit(rest, '.')) {
+            int64_t idx = 0;
+            if (!absl::SimpleAtoi(idx_str, &idx) || !val->GetType()->IsTuple() ||
+                idx < 0 || idx >= val->GetType()->AsTupleOrDie()->size()) {
+              return absl::InvalidArgumentError(absl::StrFormat(
+                  "Invalid extern instantiation `%s` output port `%s`",
+                  ext->name(), port_name));
+            }
+            XLS_ASSIGN_OR_RETURN(
+                val, block->MakeNode<TupleIndex>(out->loc(), val, idx));
+          }
+        }
+        if (val->GetType() != out->GetType()) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Extern instantiation `%s` output port `%s` has type %s, "
+              "expected %s",
+              ext->name(), port_name, out->GetType()->ToString(),
+              val->GetType()->ToString()));
+        }
+        XLS_RETURN_IF_ERROR(out->ReplaceUsesWith(val));
+      }
+
+      XLS_RETURN_IF_ERROR(block->RemoveInstantiationAndConnections(ext));
+      changed = true;
+    }
+    return changed;
+  }
+};
 
 class CheckNoInstantiationsOnTop : public verilog::CodegenPass {
  public:
@@ -95,6 +225,7 @@ std::unique_ptr<verilog::CodegenCompoundPass> PrepareForJitPassPipeline() {
       "prepare_for_jit", "Process the IR to make it compatible with the jit");
   passes->Add<verilog::MaybeMaterializeFifosPass>();
   passes->Add<verilog::BlockInliningPass>();
+  passes->Add<LowerExternInstantiationsPass>();
   passes->Add<CheckNoInstantiationsOnTop>();
   return passes;
 }

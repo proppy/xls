@@ -1537,4 +1537,44 @@ fn f(s0: bits[0]) -> bits[8] {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(IrParserTest, ParseExternInstantiationRoundTrip) {
+  constexpr std::string_view kProgram = R"(package test
+
+#[ffi_proto("""code_template: "my_dac {fn} (.d({d}), .out({return}));" """)]
+fn __dac__r2r_dac_8bit(d: bits[8] id=1) -> bits[1] {
+  ret bit_slice.2: bits[1] = bit_slice(d, start=7, width=1, id=2)
+}
+
+top block top_blk(in_d: bits[8], out_b: bits[1]) {
+  instantiation dac_inst(foreign_function=__dac__r2r_dac_8bit, kind=extern)
+  in_d: bits[8] = input_port(name=in_d, id=3)
+  instantiation_input.4: () = instantiation_input(in_d, instantiation=dac_inst, port_name=d, id=4)
+  instantiation_output.5: bits[1] = instantiation_output(instantiation=dac_inst, port_name=return, id=5)
+  out_b: () = output_port(instantiation_output.5, name=out_b, id=6)
+}
+)";
+  XLS_ASSERT_OK_AND_ASSIGN(auto package, Parser::ParsePackage(kProgram));
+  std::string dumped = package->DumpIr();
+  XLS_ASSERT_OK_AND_ASSIGN(auto reparsed, Parser::ParsePackage(dumped));
+  EXPECT_EQ(reparsed->DumpIr(), dumped);
+
+  constexpr std::string_view kMissingFn = R"(package test
+top block top_blk() {
+  instantiation dac_inst(kind=extern)
+}
+)";
+  EXPECT_THAT(Parser::ParsePackage(kMissingFn),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must specify foreign_function")));
+
+  constexpr std::string_view kUnknownFn = R"(package test
+top block top_blk() {
+  instantiation dac_inst(foreign_function=does_not_exist, kind=extern)
+}
+)";
+  EXPECT_THAT(Parser::ParsePackage(kUnknownFn),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("No such function 'does_not_exist'")));
+}
+
 }  // namespace xls

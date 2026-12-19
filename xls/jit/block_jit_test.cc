@@ -360,7 +360,62 @@ TEST_F(BlockJitTest, SetRegistersWithViewsRaw) {
                                    Pair("output_reg", Value(UBits(42, 16)))));
 }
 
-TEST_F(BlockJitTest, ExternInstantiationIsAnError) {
+TEST_F(BlockJitTest, ExternInstantiationUsesFallbackFunction) {
+  auto p = CreatePackage();
+  FunctionBuilder fb("extern_target", p.get());
+  fb.Add(fb.Param("foo", p->GetBitsType(32)), fb.Literal(UBits(32, 32)));
+  ForeignFunctionData ffi_data;
+  ffi_data.set_code_template("{fn} (.foo({foo}), .out({return}))");
+  fb.SetForeignFunctionData(ffi_data);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * extern_fn, fb.Build());
+  BlockBuilder bb(TestName(), p.get());
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto inst, bb.block()->AddExternInstantiation("ffi", extern_fn));
+  bb.InstantiationInput(inst, "foo", bb.InputPort("arg", p->GetBitsType(32)));
+  bb.OutputPort("res", bb.InstantiationOutput(inst, "return"));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * blk, bb.Build());
+
+  XLS_ASSERT_OK_AND_ASSIGN(auto jit, BlockJit::Create(blk));
+  auto cont = jit->NewContinuation(kAtLastPosEdgeClock);
+  XLS_ASSERT_OK(cont->SetInputPorts({Value(UBits(10, 32))}));
+  XLS_ASSERT_OK(jit->RunOneCycle(*cont));
+  EXPECT_THAT(cont->GetOutputPorts(), ElementsAre(Value(UBits(42, 32))));
+}
+
+TEST_F(BlockJitTest, ExternInstantiationWithTupleFallbackFunction) {
+  auto p = CreatePackage();
+  Type* u16 = p->GetBitsType(16);
+  Type* pair_ty = p->GetTupleType({u16, u16});
+  FunctionBuilder fb("extern_pair", p.get());
+  BValue arg = fb.Param("a", pair_ty);
+  BValue a0 = fb.TupleIndex(arg, 0);
+  BValue a1 = fb.TupleIndex(arg, 1);
+  fb.Tuple({fb.Add(a0, a1), fb.Subtract(a0, a1)});
+  ForeignFunctionData ffi_data;
+  ffi_data.set_code_template(
+      "{fn} (.a0({a.0}), .a1({a.1}), .s({return.0}), .d({return.1}))");
+  fb.SetForeignFunctionData(ffi_data);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * extern_fn, fb.Build());
+
+  BlockBuilder bb(TestName(), p.get());
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto inst, bb.block()->AddExternInstantiation("ffi_pair", extern_fn));
+  bb.InstantiationInput(inst, "a.0", bb.InputPort("x", u16));
+  bb.InstantiationInput(inst, "a.1", bb.InputPort("y", u16));
+  bb.OutputPort("sum", bb.InstantiationOutput(inst, "return.0"));
+  bb.OutputPort("diff", bb.InstantiationOutput(inst, "return.1"));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * blk, bb.Build());
+
+  XLS_ASSERT_OK_AND_ASSIGN(auto jit, BlockJit::Create(blk));
+  auto cont = jit->NewContinuation(kAtLastPosEdgeClock);
+  XLS_ASSERT_OK(
+      cont->SetInputPorts({Value(UBits(30, 16)), Value(UBits(12, 16))}));
+  XLS_ASSERT_OK(jit->RunOneCycle(*cont));
+  EXPECT_THAT(cont->GetOutputPorts(),
+              ElementsAre(Value(UBits(42, 16)), Value(UBits(18, 16))));
+}
+
+TEST_F(BlockJitTest, ExternInstantiationMissingInputPortIsAnError) {
   auto p = CreatePackage();
   FunctionBuilder fb("extern_target", p.get());
   fb.Add(fb.Param("foo", p->GetBitsType(32)), fb.Literal(UBits(32, 32)));
@@ -371,14 +426,13 @@ TEST_F(BlockJitTest, ExternInstantiationIsAnError) {
   BlockBuilder bb(TestName(), p.get());
   XLS_ASSERT_OK_AND_ASSIGN(
       auto inst, bb.block()->AddExternInstantiation("ffi", extern_fn));
-  bb.InstantiationInput(inst, "extern_target.0",
+  bb.InstantiationInput(inst, "wrong_port",
                         bb.InputPort("arg", p->GetBitsType(32)));
   bb.OutputPort("res", bb.InstantiationOutput(inst, "return"));
   XLS_ASSERT_OK_AND_ASSIGN(Block * blk, bb.Build());
-  EXPECT_THAT(
-      BlockJit::Create(blk),
-      StatusIs(absl::StatusCode::kInternal,
-               ContainsRegex("Jit is unable to implement instantiations")));
+  EXPECT_THAT(BlockJit::Create(blk),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       ContainsRegex("missing input port")));
 }
 
 // TODO(allight): We should just support this.

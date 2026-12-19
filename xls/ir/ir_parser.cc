@@ -1755,6 +1755,20 @@ absl::StatusOr<Instantiation*> Parser::ParseInstantiation(Block* block) {
     return absl::OkStatus();
   };
 
+  std::optional<Function*> foreign_function;
+  handlers["foreign_function"] = [&]() -> absl::Status {
+    XLS_ASSIGN_OR_RETURN(Token foreign_function_name,
+                         scanner_.PopTokenOrError(LexicalTokenType::kIdent));
+    foreign_function =
+        block->package()->TryGetFunction(foreign_function_name.value());
+    if (!foreign_function.has_value()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "No such function '%s' @ %s", foreign_function_name.value(),
+          foreign_function_name.pos().ToHumanString()));
+    }
+    return absl::OkStatus();
+  };
+
   XLS_RETURN_IF_ERROR(ParseKeywordArguments(handlers,
                                             /*mandatory_keywords=*/{"kind"}));
 
@@ -1805,6 +1819,8 @@ absl::StatusOr<Instantiation*> Parser::ParseInstantiation(Block* block) {
             Field::MustNotHave(register_pop_outputs.has_value(),
                                "register_pop_outputs"),
             Field::MustNotHave(channel.has_value(), "channel"),
+            Field::MustNotHave(foreign_function.has_value(),
+                               "foreign_function"),
             Field::MustHave(instantiated_block.has_value(),
                             "instantiated_block"),
         },
@@ -1817,6 +1833,8 @@ absl::StatusOr<Instantiation*> Parser::ParseInstantiation(Block* block) {
     XLS_RETURN_IF_ERROR(check_fields(
         {
             Field::MustNotHave(instantiated_block.has_value(), "block"),
+            Field::MustNotHave(foreign_function.has_value(),
+                               "foreign_function"),
             Field::MustHave(data_type.has_value(), "data_type"),
             Field::MustHave(depth.has_value(), "depth"),
             Field::MustHave(bypass.has_value(), "bypass"),
@@ -1834,6 +1852,26 @@ absl::StatusOr<Instantiation*> Parser::ParseInstantiation(Block* block) {
                    /*register_pop_outputs=*/*register_pop_outputs,
                    /*fifo_wrapper=*/fifo_wrapper),
         *data_type, channel);
+  }
+
+  if (kind.value() == InstantiationKind::kExtern) {
+    XLS_RETURN_IF_ERROR(check_fields(
+        {
+            Field::MustNotHave(instantiated_block.has_value(), "block"),
+            Field::MustNotHave(data_type.has_value(), "data_type"),
+            Field::MustNotHave(depth.has_value(), "depth"),
+            Field::MustNotHave(bypass.has_value(), "bypass"),
+            Field::MustNotHave(register_push_outputs.has_value(),
+                               "register_push_outputs"),
+            Field::MustNotHave(register_pop_outputs.has_value(),
+                               "register_pop_outputs"),
+            Field::MustNotHave(channel.has_value(), "channel"),
+            Field::MustNotHave(fifo_wrapper.has_value(), "fifo_wrapper"),
+            Field::MustHave(foreign_function.has_value(), "foreign_function"),
+        },
+        "extern"));
+    return block->AddExternInstantiation(instantiation_name.value(),
+                                         foreign_function.value());
   }
 
   return absl::InvalidArgumentError(
