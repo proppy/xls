@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,12 +39,14 @@
 #include "llvm/include/llvm/IR/LegacyPassManager.h"
 #include "llvm/include/llvm/IR/Module.h"
 #include "llvm/include/llvm/IR/Type.h"
+#include "llvm/include/llvm/MC/TargetRegistry.h"
 #include "llvm/include/llvm/Passes/PassBuilder.h"
 #include "llvm/include/llvm/Support/Casting.h"
 #include "llvm/include/llvm/Support/CodeGen.h"
 #include "llvm/include/llvm/Support/Error.h"
 #include "llvm/include/llvm/Support/raw_ostream.h"
 #include "llvm/include/llvm/Target/TargetMachine.h"
+#include "llvm/include/llvm/Target/TargetOptions.h"
 #include "llvm/include/llvm/TargetParser/AArch64TargetParser.h"
 #include "llvm/include/llvm/TargetParser/Host.h"
 #include "llvm/include/llvm/TargetParser/SubtargetFeature.h"
@@ -81,12 +84,35 @@ AotCompiler::CreateTargetMachine() {
     return absl::InternalError(
         absl::StrCat("Unsupported value for aot_target: ", aot_target));
   }
+  if (aot_target == "wasm32" || aot_target == "wasm64") {
+    llvm::Triple target_triple(aot_target == "wasm32"
+                                   ? "wasm32-unknown-unknown"
+                                   : "wasm64-unknown-unknown");
+    std::string lookup_error;
+    const llvm::Target* target =
+        llvm::TargetRegistry::lookupTarget(target_triple, lookup_error);
+    if (target == nullptr) {
+      return absl::InternalError(
+          absl::StrCat("Unable to look up Wasm target: ", lookup_error));
+    }
+    // WebAssembly reports HasJIT=false, so we construct the TargetMachine
+    // directly with JIT=false instead of via JITTargetMachineBuilder, and use
+    // Reloc::Model::Static so emitted .o files link cleanly with wasm-ld/emcc.
+    std::unique_ptr<llvm::TargetMachine> target_machine(
+        target->createTargetMachine(target_triple, /*CPU=*/"", /*Features=*/"",
+                                    llvm::TargetOptions(),
+                                    llvm::Reloc::Model::Static,
+                                    /*CM=*/std::nullopt,
+                                    llvm::CodeGenOptLevel::Default,
+                                    /*JIT=*/false));
+    if (target_machine == nullptr) {
+      return absl::InternalError(
+          absl::StrCat("Unable to create target machine for ", aot_target));
+    }
+    return target_machine;
+  }
   llvm::Triple target_triple;
-  if (aot_target == "wasm32") {
-    target_triple = llvm::Triple("wasm32-unknown-unknown");
-  } else if (aot_target == "wasm64") {
-    target_triple = llvm::Triple("wasm64-unknown-unknown");
-  } else if (aot_target != "native") {
+  if (aot_target != "native") {
     target_triple = llvm::Triple(llvm::sys::getProcessTriple());
     target_triple.setArchName(aot_target);
   }
@@ -100,17 +126,11 @@ AotCompiler::CreateTargetMachine() {
                      llvm::toString(error_or_target_builder.takeError())));
   };
 
-  if (error_or_target_builder->getTargetTriple().isWasm()) {
-    // Emit static relocatable Wasm objects that link cleanly with wasm-ld/emcc
-    // without requiring dynamic-linking side-module imports (__memory_base).
-    error_or_target_builder->setRelocationModel(llvm::Reloc::Model::Static);
-  } else {
-    error_or_target_builder->setRelocationModel(llvm::Reloc::Model::PIC_);
-    error_or_target_builder->setCodeModel(
-        error_or_target_builder->getTargetTriple().isAArch64()
-            ? llvm::CodeModel::Large
-            : llvm::CodeModel::Medium);
-  }
+  error_or_target_builder->setRelocationModel(llvm::Reloc::Model::PIC_);
+  error_or_target_builder->setCodeModel(
+      error_or_target_builder->getTargetTriple().isAArch64()
+          ? llvm::CodeModel::Large
+          : llvm::CodeModel::Medium);
 
   // In ahead-of-time compilation we're compiling on machines we are not
   // immediately about to run on, where runtime machines may have
@@ -135,9 +155,7 @@ AotCompiler::CreateTargetMachine() {
       error_or_target_builder->addFeatures(features);
       break;
     }
-    case llvm::Triple::aarch64:
-    case llvm::Triple::wasm32:
-    case llvm::Triple::wasm64: {
+    case llvm::Triple::aarch64: {
       error_or_target_builder->getFeatures() = llvm::SubtargetFeatures();
       break;
     }
