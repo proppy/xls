@@ -101,9 +101,19 @@ jobs:
             //xls/public:test_c_api_symbols 2>&1 | tee /tmp/bazel_test.log
           rc=${PIPESTATUS[0]}
           if [[ "${rc}" -ne 0 ]]; then
-            grep -E "FAILED|Actual:|Expected:|Error|error:|Failure|Check failed" /tmp/bazel_test.log | tail -n 30 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
+            python3 -c '
+          import re
+          lines = open("/tmp/bazel_test.log", "r", errors="replace").read().splitlines()
+          out = []
+          for i, line in enumerate(lines):
+            if re.match(r"^\[\s*(RUN|OK)\s*\]", line): continue
+            if re.search(r"\[  FAILED  \]|FAILED TO BUILD|Failure$|Value of:|Actual:|Expected:|Which is:|Check failed|error:|^\s*//xls/.*FAILED|FAILED:", line):
+              for j in range(max(0, i - 1), min(len(lines), i + 5)):
+                if not re.match(r"^\[\s*(RUN|OK)\s*\]", lines[j]): out.append(lines[j])
+          dedup = list(dict.fromkeys(out))[-60:] or lines[-30:]
+          for idx in range(0, len(dedup), 10):
+            print("::error::" + "%0A".join(dedup[idx : idx + 10]).replace("\r", ""))
+          '
             exit "${rc}"
           fi
 
