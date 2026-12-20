@@ -3869,8 +3869,10 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
               file_table_);
         }
         value_expr = std::get<Expr*>(value_node);
-      } else if (binding->expr() != nullptr) {
-        value_expr = binding->expr();
+      } else if (binding->default_expr_or_type().has_value() &&
+                 std::holds_alternative<Expr*>(
+                     *binding->default_expr_or_type())) {
+        value_expr = std::get<Expr*>(*binding->default_expr_or_type());
         eval_ti = config_ti;
       } else {
         return ArgCountMismatchErrorStatus(
