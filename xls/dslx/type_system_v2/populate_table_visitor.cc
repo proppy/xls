@@ -2115,6 +2115,75 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     return DefaultHandler(node);
   }
 
+  absl::Status HandleProcAlias(const ProcAlias* node) override {
+    VLOG(5) << "HandleProcAlias: " << node->ToString();
+    XLS_RETURN_IF_ERROR(node->name_def()->Accept(this));
+    XLS_RETURN_IF_ERROR(ToAstNode(node->target())->Accept(this));
+
+    // Constrain explicit non-type parametric arguments on the proc alias to
+    // the target proc's formal binding types so bare literals (e.g. `Foo<8>`)
+    // evaluate with the binding's bit width rather than a minimal auto-sized
+    // width.
+    std::vector<ParametricBinding*> bindings;
+    if (std::holds_alternative<NameRef*>(node->target())) {
+      const NameRef* name_ref = std::get<NameRef*>(node->target());
+      if (std::holds_alternative<const NameDef*>(name_ref->name_def())) {
+        const AstNode* definer =
+            std::get<const NameDef*>(name_ref->name_def())->definer();
+        if (std::optional<const AstNode*> resolved =
+                import_data_.ResolveUseImportedTarget(definer)) {
+          definer = *resolved;
+        }
+        if (definer != nullptr) {
+          if (definer->kind() == AstNodeKind::kProc) {
+            bindings =
+                absl::down_cast<const Proc*>(definer)->parametric_bindings();
+          } else if (definer->kind() == AstNodeKind::kProcDef) {
+            bindings =
+                absl::down_cast<const ProcDef*>(definer)->parametric_bindings();
+          } else if (definer->kind() == AstNodeKind::kTypeAlias) {
+            XLS_ASSIGN_OR_RETURN(
+                std::optional<StructOrProcRef> ref,
+                GetStructOrProcRef(
+                    &absl::down_cast<const TypeAlias*>(definer)
+                         ->type_annotation(),
+                    import_data_));
+            if (ref.has_value() && ref->def->kind() == AstNodeKind::kProcDef) {
+              bindings = ref->def->parametric_bindings();
+            }
+          }
+        }
+      }
+    } else {
+      const ColonRef* colon_ref = std::get<ColonRef*>(node->target());
+      XLS_ASSIGN_OR_RETURN(std::optional<StructOrProcRef> ref,
+                           GetStructOrProcRef(colon_ref, import_data_));
+      if (ref.has_value() && ref->def->kind() == AstNodeKind::kProcDef) {
+        bindings = ref->def->parametric_bindings();
+      } else if (std::optional<const AstNode*> target =
+                     table_.GetColonRefTarget(colon_ref);
+                 target.has_value() && (*target)->kind() == AstNodeKind::kProc) {
+        bindings =
+            absl::down_cast<const Proc*>(*target)->parametric_bindings();
+      }
+    }
+
+    for (int i = 0; i < node->parametrics().size(); i++) {
+      ExprOrType parametric = node->parametrics()[i];
+      if (i < bindings.size() &&
+          !bindings[i]->type_annotation()->IsAnnotation<GenericTypeAnnotation>() &&
+          std::holds_alternative<Expr*>(parametric)) {
+        const Expr* actual_expr = std::get<Expr*>(parametric);
+        XLS_RETURN_IF_ERROR(
+            DefineAndSetTypeVariable(actual_expr, "actual_expr"));
+        XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
+            actual_expr, bindings[i]->type_annotation()));
+      }
+      XLS_RETURN_IF_ERROR(ToAstNode(parametric)->Accept(this));
+    }
+    return absl::OkStatus();
+  }
+
   absl::Status HandleQuickCheck(const QuickCheck* node) override {
     if (node->fn()->IsParametric()) {
       return TypeInferenceErrorStatus(

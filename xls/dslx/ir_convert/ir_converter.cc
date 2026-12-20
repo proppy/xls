@@ -596,9 +596,39 @@ absl::Status ConvertOneFunctionIntoPackage(Module* module,
   if (proc_alias.ok()) {
     XLS_ASSIGN_OR_RETURN(TypeInfo * ti, import_data->GetRootTypeInfo());
     ResolvedProcAlias resolved_alias = ti->GetResolvedProcAlias(*proc_alias);
+    if (resolved_alias.proc_def != nullptr) {
+      if (!options.convert_tests && IsTestProcDef(resolved_alias.proc_def)) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("IR conversion of tests is disabled, but "
+                            "conversion of a test proc '%s' from module %s was "
+                            "requested.",
+                            entry_function_name, module->name()));
+      }
+      return ConvertOneFunctionIntoPackageInternal(
+          resolved_alias.proc_def, import_data, options, conv, resolved_alias);
+    }
     XLS_RETURN_IF_ERROR(CheckAcceptableTopProc(resolved_alias.proc));
     return ConvertOneFunctionIntoPackageInternal(
         resolved_alias.proc, import_data, options, conv, resolved_alias);
+  }
+
+  absl::StatusOr<TypeAlias*> type_alias =
+      module->GetMemberOrError<TypeAlias>(entry_function_name);
+  if (type_alias.ok()) {
+    XLS_ASSIGN_OR_RETURN(TypeInfo * ti, import_data->GetRootTypeInfo());
+    std::optional<ResolvedProcAlias> resolved_alias =
+        ti->GetResolvedProcAliasOption(*type_alias);
+    if (resolved_alias.has_value() && resolved_alias->proc_def != nullptr) {
+      if (!options.convert_tests && IsTestProcDef(resolved_alias->proc_def)) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("IR conversion of tests is disabled, but "
+                            "conversion of a test proc '%s' from module %s was "
+                            "requested.",
+                            entry_function_name, module->name()));
+      }
+      return ConvertOneFunctionIntoPackageInternal(
+          resolved_alias->proc_def, import_data, options, conv, resolved_alias);
+    }
   }
 
   return absl::InvalidArgumentError(

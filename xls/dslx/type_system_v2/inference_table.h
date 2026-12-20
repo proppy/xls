@@ -439,6 +439,12 @@ class InferenceTable {
       const std::vector<Expr*>& parametrics, const Function& config_or_next,
       TypeInfo* ti) = 0;
 
+  virtual absl::StatusOr<ParametricContext*> AddProcDefAliasParametricContext(
+      const AstNode& alias, const ProcDef& proc_def, const Function& fn,
+      const ParametricEnv& env,
+      absl::flat_hash_map<const NameDef*, ExprOrType> value_exprs,
+      const TypeAnnotation* self_type, TypeInfo* ti) = 0;
+
   // Finds an existing `ParametricContext` in the table that represents an
   // invocation of the same function with the same parametrics as `context` and
   // `env`.

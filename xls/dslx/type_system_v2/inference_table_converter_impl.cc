@@ -1570,6 +1570,25 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
     trace.SetResult(**type);
     XLS_RETURN_IF_ERROR(constant_collector_->CollectConstants(
         parametric_context, node, **type, ti));
+    if (node->kind() == AstNodeKind::kTypeAlias &&
+        !parametric_context.has_value() && (*type)->IsProc() &&
+        (node->parent() == nullptr ||
+         node->parent()->kind() == AstNodeKind::kModule)) {
+      const auto* type_alias = absl::down_cast<const TypeAlias*>(node);
+      XLS_ASSIGN_OR_RETURN(
+          std::optional<StructOrProcRef> proc_ref,
+          GetStructOrProcRef(&type_alias->type_annotation(), import_data_));
+      if (proc_ref.has_value() &&
+          proc_ref->def->kind() == AstNodeKind::kProcDef) {
+        XLS_ASSIGN_OR_RETURN(
+            std::optional<ResolvedProcAlias> resolved,
+            ResolveProcDefAlias(type_alias, type_alias->identifier(), *proc_ref,
+                                /*require_top_eligible=*/false));
+        if (resolved.has_value()) {
+          ti->SetResolvedProcAlias(type_alias, std::move(*resolved));
+        }
+      }
+    }
     VLOG(5) << "Generated type: " << (*ti->GetItem(node))->ToString()
             << " for node: " << node->ToString() << " in TI module "
             << module_.name() << " with TI name " << ti->name();
@@ -3469,26 +3488,324 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
     return absl::OkStatus();
   }
 
+  absl::StatusOr<std::optional<ResolvedProcAlias>> ResolveProcDefAlias(
+      const AstNode* alias_node, std::string_view alias_name,
+      const StructOrProcRef& proc_ref, bool require_top_eligible) {
+    const auto* proc_def = absl::down_cast<const ProcDef*>(proc_ref.def);
+    Span span = alias_node->GetSpan().value_or(Span::None());
+    if (!proc_def->impl().has_value()) {
+      if (!require_top_eligible) {
+        return std::nullopt;
+      }
+      return TypeInferenceErrorStatus(
+          span, nullptr,
+          absl::Substitute("Cannot create proc alias '$0' for proc '$1' "
+                           "because it does not have an impl with a "
+                           "constructor.",
+                           alias_name, proc_def->identifier()),
+          file_table_);
+    }
+
+    std::optional<const ParametricContext*> struct_context;
+    ParametricEnv env;
+    if (proc_def->IsParametric()) {
+      if (proc_ref.parametrics.size() >
+          proc_def->parametric_bindings().size()) {
+        return ArgCountMismatchErrorStatus(
+            span,
+            absl::Substitute(
+                "Too many parametric values supplied; limit: $0 given: $1",
+                proc_def->parametric_bindings().size(),
+                proc_ref.parametrics.size()),
+            file_table_);
+      }
+      XLS_RETURN_IF_ERROR(VerifyAllParametricsSatisfied(
+          proc_def->parametric_bindings(), proc_ref.parametrics,
+          proc_def->identifier(), span, file_table_));
+      XLS_ASSIGN_OR_RETURN(struct_context,
+                           GetOrCreateParametricStructContext(
+                               /*parent_context=*/std::nullopt, proc_ref,
+                               alias_node));
+      env = table_.GetParametricEnv(*struct_context);
+    } else if (!proc_ref.parametrics.empty()) {
+      return ArgCountMismatchErrorStatus(
+          span,
+          absl::Substitute("Expected 0 parametrics to be specified by alias "
+                           "for proc $0; got $1.",
+                           proc_def->identifier(),
+                           proc_ref.parametrics.size()),
+          file_table_);
+    }
+
+    // Identify static constructors returning this ProcDef.
+    std::vector<Function*> constructors;
+    for (ImplMember member : (*proc_def->impl())->members()) {
+      if (!std::holds_alternative<Function*>(member)) {
+        continue;
+      }
+      Function* fn = std::get<Function*>(member);
+      if (fn->IsMethod() || fn->return_type() == nullptr) {
+        continue;
+      }
+      XLS_ASSIGN_OR_RETURN(
+          std::optional<const StructDefBase*> ret_def,
+          GetStructOrProcDef(fn->return_type(), import_data_));
+      if (ret_def.has_value() && *ret_def == proc_def) {
+        constructors.push_back(fn);
+      }
+    }
+
+    if (constructors.empty()) {
+      if (!require_top_eligible) {
+        return std::nullopt;
+      }
+      return TypeInferenceErrorStatus(
+          span, nullptr,
+          absl::Substitute("Proc '$0' does not have a constructor, i.e., a "
+                           "static function returning Self, so it cannot be "
+                           "aliased as a top proc.",
+                           proc_def->identifier()),
+          file_table_);
+    }
+    if (constructors.size() > 1) {
+      if (!require_top_eligible) {
+        return std::nullopt;
+      }
+      return TypeInferenceErrorStatus(
+          span, nullptr,
+          absl::Substitute("Proc '$0' has $1 possible constructors, i.e. "
+                           "static functions returning Self. In order to be "
+                           "aliased as a top proc, there must only be one "
+                           "constructor.",
+                           proc_def->identifier(), constructors.size()),
+          file_table_);
+    }
+
+    Function* constructor = constructors.front();
+    if (constructor->IsParametric()) {
+      if (!require_top_eligible) {
+        return std::nullopt;
+      }
+      return TypeInferenceErrorStatus(
+          span, nullptr,
+          absl::Substitute("Proc '$0' constructor '$1' has function-level "
+                           "parametrics and cannot be aliased as a top proc.",
+                           proc_def->identifier(), constructor->identifier()),
+          file_table_);
+    }
+
+    for (const Param* param : constructor->params()) {
+      XLS_ASSIGN_OR_RETURN(
+          std::unique_ptr<Type> param_type,
+          Concretize(param->type_annotation(), struct_context));
+      if (!param_type->GetDirectOrElementChannelType().has_value()) {
+        if (!require_top_eligible) {
+          return std::nullopt;
+        }
+        return TypeInferenceErrorStatus(
+            span, nullptr,
+            absl::Substitute("Cannot alias proc '$0' as a top proc due to "
+                             "non-channel constructor parameter '$1'.",
+                             proc_def->identifier(), param->ToInlineString()),
+            file_table_);
+      }
+    }
+
+    std::optional<Function*> next_fn = GetProcNextFunction(proc_def);
+    if (!next_fn.has_value()) {
+      if (!require_top_eligible) {
+        return std::nullopt;
+      }
+      XLS_RET_CHECK(next_fn.has_value());
+    }
+
+    if (!proc_def->IsParametric()) {
+      if (proc_def->owner() == &module_) {
+        XLS_RETURN_IF_ERROR(
+            ConvertSubtree(*proc_def->impl(), std::nullopt, std::nullopt));
+      }
+      XLS_ASSIGN_OR_RETURN(TypeInfo * proc_ti,
+                           import_data_.GetRootTypeInfoForNode(proc_def));
+      XLS_ASSIGN_OR_RETURN(std::vector<ProcInitializerWithTypeInfo> inits,
+                           proc_ti->GetCanonicalProcInitializers(proc_def));
+      if (inits.empty()) {
+        if (!require_top_eligible) {
+          return std::nullopt;
+        }
+        return TypeInferenceErrorStatus(
+            span, nullptr,
+            absl::Substitute("Failed to find proc initializer for proc '$0'.",
+                             proc_def->identifier()),
+            file_table_);
+      }
+      ProcInitializerWithTypeInfo init = inits.front();
+      return ResolvedProcAlias{
+          .name = std::string(alias_name),
+          .proc_def = const_cast<ProcDef*>(proc_def),
+          .env = ParametricEnv{},
+          .config_type_info = init.constructor_type_info,
+          .next_type_info = init.next_type_info,
+          .proc_def_initializer = std::move(init),
+      };
+    }
+
+    XLS_RET_CHECK(struct_context.has_value());
+    XLS_RET_CHECK((*struct_context)->self_type().has_value());
+    const TypeAnnotation* self_type = *(*struct_context)->self_type();
+    XLS_ASSIGN_OR_RETURN(
+        (absl::flat_hash_map<const NameDef*, ExprOrType> value_exprs),
+        table_.GetParametricValueExprs(*struct_context));
+
+    auto convert_impl_fn =
+        [&](const Function* fn) -> absl::StatusOr<ParametricContext*> {
+      XLS_ASSIGN_OR_RETURN(
+          TypeInfo * fn_ti,
+          import_data_.type_info_owner().New(
+              file_table_,
+              absl::StrCat("proc_alias_", alias_name, "_", fn->identifier()),
+              (*struct_context)->type_info()));
+      XLS_ASSIGN_OR_RETURN(
+          ParametricContext * fn_context,
+          table_.AddProcDefAliasParametricContext(
+              *alias_node, *proc_def, *fn, env, value_exprs, self_type, fn_ti));
+      FunctionAndTargetObject target_obj{
+          .function = fn,
+          .target_object = std::nullopt,
+          .target_struct_context = struct_context,
+          .target_object_type = self_type,
+      };
+      XLS_ASSIGN_OR_RETURN(
+          ParametricFunctionSignature signature,
+          ResolveParametricFunctionSignature(
+              target_obj, fn_context, env, /*caller=*/std::nullopt,
+              /*caller_context=*/std::nullopt, alias_node));
+      XLS_RETURN_IF_ERROR(ConvertParametricFunctionBody(
+          fn, fn_context, signature.canonicalized));
+      return fn_context;
+    };
+
+    XLS_ASSIGN_OR_RETURN(ParametricContext * constructor_context,
+                         convert_impl_fn(constructor));
+    XLS_ASSIGN_OR_RETURN(ParametricContext * next_context,
+                         convert_impl_fn(*next_fn));
+
+    XLS_ASSIGN_OR_RETURN(
+        std::vector<ProcInitializerWithTypeInfo> initializers,
+        constructor_context->type_info()->GetCanonicalProcInitializers(
+            proc_def));
+    std::optional<ProcInitializerWithTypeInfo> matched_init;
+    for (const ProcInitializerWithTypeInfo& init : initializers) {
+      if (init.constructor_type_info == constructor_context->type_info()) {
+        matched_init = init;
+        break;
+      }
+    }
+    if (!matched_init.has_value()) {
+      if (!require_top_eligible) {
+        return std::nullopt;
+      }
+      return TypeInferenceErrorStatus(
+          span, nullptr,
+          absl::Substitute("Failed to find proc initializer for proc '$0'.",
+                           proc_def->identifier()),
+          file_table_);
+    }
+
+    XLS_RETURN_IF_ERROR(
+        constructor_context->type_info()->SetCanonicalProcNextTypeInfo(
+            matched_init->initializer, next_context->type_info()));
+    matched_init->next_type_info = next_context->type_info();
+    matched_init->test_only = false;
+
+    return ResolvedProcAlias{
+        .name = std::string(alias_name),
+        .proc_def = const_cast<ProcDef*>(proc_def),
+        .env = env,
+        .config_type_info = constructor_context->type_info(),
+        .next_type_info = next_context->type_info(),
+        .proc_def_initializer = std::move(*matched_init),
+    };
+  }
+
   absl::StatusOr<ResolvedProcAlias> ResolveProcAlias(TypeInfo* alias_ti,
                                                      const ProcAlias* alias) {
-    // Determine the target proc.
+    // Determine the target proc (either legacy `Proc` or impl-style `ProcDef`).
     AstNode* target_node = nullptr;
+    std::optional<StructOrProcRef> proc_def_ref;
     if (std::holds_alternative<NameRef*>(alias->target())) {
       const NameRef* name_ref = std::get<NameRef*>(alias->target());
       if (std::holds_alternative<const NameDef*>(name_ref->name_def())) {
         const NameDef* def = std::get<const NameDef*>(name_ref->name_def());
         target_node = def->definer();
+        if (std::optional<const AstNode*> resolved =
+                import_data_.ResolveUseImportedTarget(target_node)) {
+          target_node = const_cast<AstNode*>(*resolved);
+        }
       } else if (std::holds_alternative<BuiltinNameDef*>(
                      name_ref->name_def())) {
         target_node = const_cast<BuiltinNameDef*>(
             std::get<BuiltinNameDef*>(name_ref->name_def()));
       }
-    } else {
-      std::optional<const AstNode*> target =
-          table_.GetColonRefTarget(std::get<ColonRef*>(alias->target()));
-      if (target.has_value()) {
-        target_node = const_cast<AstNode*>(*target);
+      if (target_node != nullptr) {
+        if (target_node->kind() == AstNodeKind::kProcDef) {
+          proc_def_ref = StructOrProcRef{
+              .def = absl::down_cast<const ProcDef*>(target_node),
+              .parametrics = alias->parametrics(),
+          };
+        } else if (target_node->kind() == AstNodeKind::kTypeAlias) {
+          const auto* type_alias = absl::down_cast<const TypeAlias*>(target_node);
+          XLS_ASSIGN_OR_RETURN(
+              std::optional<StructOrProcRef> ref,
+              GetStructOrProcRef(&type_alias->type_annotation(), import_data_));
+          if (ref.has_value() && ref->def->kind() == AstNodeKind::kProcDef) {
+            if (!alias->parametrics().empty()) {
+              if (!ref->parametrics.empty()) {
+                return TypeInferenceErrorStatus(
+                    alias->span(), nullptr,
+                    absl::Substitute("Parametric values defined multiple times "
+                                     "for proc alias `$0`.",
+                                     alias->identifier()),
+                    file_table_);
+              }
+              ref->parametrics = alias->parametrics();
+            }
+            proc_def_ref = std::move(*ref);
+          }
+        }
       }
+    } else {
+      const ColonRef* colon_ref = std::get<ColonRef*>(alias->target());
+      XLS_ASSIGN_OR_RETURN(std::optional<StructOrProcRef> ref,
+                           GetStructOrProcRef(colon_ref, import_data_));
+      if (ref.has_value() && ref->def->kind() == AstNodeKind::kProcDef) {
+        if (!alias->parametrics().empty()) {
+          if (!ref->parametrics.empty()) {
+            return TypeInferenceErrorStatus(
+                alias->span(), nullptr,
+                absl::Substitute("Parametric values defined multiple times for "
+                                 "proc alias `$0`.",
+                                 alias->identifier()),
+                file_table_);
+          }
+          ref->parametrics = alias->parametrics();
+        }
+        proc_def_ref = std::move(*ref);
+      } else {
+        std::optional<const AstNode*> target =
+            table_.GetColonRefTarget(colon_ref);
+        if (target.has_value()) {
+          target_node = const_cast<AstNode*>(*target);
+        }
+      }
+    }
+
+    if (proc_def_ref.has_value()) {
+      XLS_ASSIGN_OR_RETURN(
+          std::optional<ResolvedProcAlias> resolved,
+          ResolveProcDefAlias(alias, alias->identifier(), *proc_def_ref,
+                              /*require_top_eligible=*/true));
+      XLS_RET_CHECK(resolved.has_value());
+      return std::move(*resolved);
     }
 
     if (target_node == nullptr || target_node->kind() != AstNodeKind::kProc) {
@@ -3499,9 +3816,7 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
 
     Proc* proc = absl::down_cast<Proc*>(target_node);
 
-    // For now, require all parametrics to be specified.
-    // TODO: Support default exprs here.
-    if (alias->parametrics().size() != proc->parametric_bindings().size()) {
+    if (alias->parametrics().size() > proc->parametric_bindings().size()) {
       return ArgCountMismatchErrorStatus(
           alias->span(),
           absl::Substitute("Expected $0 parametrics to be specified by alias "
@@ -3517,7 +3832,7 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
     TypeInfo* ti = frame->type_info();
 
     // For a non-parametric proc, that's it.
-    if (alias->parametrics().empty()) {
+    if (proc->parametric_bindings().empty()) {
       return ResolvedProcAlias{.name = alias->identifier(),
                                .proc = proc,
                                .env = ParametricEnv{},
@@ -3540,21 +3855,36 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
             ti));
     absl::flat_hash_map<std::string, InterpValue> parametrics;
     std::vector<Expr*> parametric_exprs;
-    parametric_exprs.reserve(alias->parametrics().size());
-    for (int i = 0; i < alias->parametrics().size(); i++) {
+    parametric_exprs.reserve(proc->parametric_bindings().size());
+    for (int i = 0; i < proc->parametric_bindings().size(); i++) {
       const ParametricBinding* binding = proc->parametric_bindings()[i];
-      ExprOrType value_node = alias->parametrics()[i];
-      if (!std::holds_alternative<Expr*>(value_node)) {
-        return TypeInferenceErrorStatus(
-            *ToAstNode(value_node)->GetSpan(), nullptr,
-            "Expected expression but got type for proc alias parametric.",
+      Expr* value_expr = nullptr;
+      TypeInfo* eval_ti = alias_ti;
+      if (i < alias->parametrics().size()) {
+        ExprOrType value_node = alias->parametrics()[i];
+        if (!std::holds_alternative<Expr*>(value_node)) {
+          return TypeInferenceErrorStatus(
+              *ToAstNode(value_node)->GetSpan(), nullptr,
+              "Expected expression but got type for proc alias parametric.",
+              file_table_);
+        }
+        value_expr = std::get<Expr*>(value_node);
+      } else if (binding->expr() != nullptr) {
+        value_expr = binding->expr();
+        eval_ti = config_ti;
+      } else {
+        return ArgCountMismatchErrorStatus(
+            alias->span(),
+            absl::Substitute("Expected $0 parametrics to be specified by alias "
+                             "for proc $1; got $2.",
+                             proc->parametric_bindings().size(),
+                             proc->identifier(), alias->parametrics().size()),
             file_table_);
       }
-      Expr* value_expr = std::get<Expr*>(value_node);
       parametric_exprs.push_back(value_expr);
       XLS_ASSIGN_OR_RETURN(
           InterpValue value,
-          evaluator_->Evaluate(std::nullopt, alias_ti,
+          evaluator_->Evaluate(std::nullopt, eval_ti,
                                binding->type_annotation(), value_expr));
       XLS_ASSIGN_OR_RETURN(
           std::unique_ptr<Type> binding_type,

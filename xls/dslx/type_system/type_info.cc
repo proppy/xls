@@ -278,6 +278,18 @@ absl::Status TypeInfo::NoteProcNextInvocation(
   return absl::OkStatus();
 }
 
+absl::Status TypeInfo::SetCanonicalProcNextTypeInfo(
+    const InterpValue& canonical_initializer, TypeInfo* next_type_info) {
+  TypeInfo* root = GetRoot();
+  const auto it =
+      root->decorated_canonical_proc_initializer_.find(canonical_initializer);
+  XLS_RET_CHECK(it != root->decorated_canonical_proc_initializer_.end());
+  if (it->second->next_type_info == it->second->constructor_type_info) {
+    it->second->next_type_info = next_type_info;
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<ProcInitializerWithTypeInfo>
 TypeInfo::GetCanonicalProcInitializer(const InterpValue& external_initializer) {
   TypeInfo* root = GetRoot();

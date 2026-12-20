@@ -403,6 +403,44 @@ class ConversionRecordVisitor : public AstNodeRecursiveVisitor {
     }
 
     TypeInfo* proc_owner_ti = GetTypeInfo(p);
+    if (top_ == *next_fn && resolved_proc_alias_.has_value()) {
+      XLS_RET_CHECK(resolved_proc_alias_->proc_def == p);
+      XLS_RET_CHECK(resolved_proc_alias_->proc_def_initializer.has_value());
+      const ProcInitializerWithTypeInfo& canonical_initializer =
+          *resolved_proc_alias_->proc_def_initializer;
+      XLS_ASSIGN_OR_RETURN(
+          std::vector<InterpValue> spawns,
+          canonical_initializer.constructor_type_info->GetProcDefSpawnsFrom(p));
+      for (const InterpValue& external_initializer : spawns) {
+        const ProcDef* spawnee =
+            external_initializer.GetProcInitializerOrDie().proc_def();
+        XLS_ASSIGN_OR_RETURN(
+            ProcInitializerWithTypeInfo spawnee_canonical_initializer,
+            proc_owner_ti->GetCanonicalProcInitializer(external_initializer));
+        ConversionRecordVisitor visitor(
+            spawnee->owner(), spawnee_canonical_initializer.next_type_info,
+            include_tests_, proc_id_factory_, /*top=*/nullptr,
+            /*resolved_proc_alias=*/std::nullopt, records_,
+            processed_invocations_);
+        XLS_RETURN_IF_ERROR(spawnee->Accept(&visitor));
+      }
+
+      ConversionRecordVisitor next_visitor(
+          p->owner(), canonical_initializer.next_type_info, include_tests_,
+          proc_id_factory_, top_, /*resolved_proc_alias=*/std::nullopt,
+          records_, processed_invocations_);
+      XLS_RETURN_IF_ERROR(next_visitor.DefaultHandler(*next_fn));
+
+      ProcId proc_id = proc_id_factory_->CreateProcId(p);
+      proc_id.alias_name = resolved_proc_alias_->name;
+      XLS_ASSIGN_OR_RETURN(
+          ConversionRecord cr,
+          MakeConversionRecord(p, proc_id, /*top=*/true,
+                               canonical_initializer));
+      records_.push_back(std::move(cr));
+      return absl::OkStatus();
+    }
+
     XLS_ASSIGN_OR_RETURN(
         std::vector<ProcInitializerWithTypeInfo> canonical_initializers,
         proc_owner_ti->GetCanonicalProcInitializers(p));
@@ -432,8 +470,9 @@ class ConversionRecordVisitor : public AstNodeRecursiveVisitor {
             proc_owner_ti->GetCanonicalProcInitializer(external_initializer));
         ConversionRecordVisitor visitor(
             spawnee->owner(), spawnee_canonical_initializer.next_type_info,
-            include_tests_, proc_id_factory_, top_, resolved_proc_alias_,
-            records_, processed_invocations_);
+            include_tests_, proc_id_factory_, /*top=*/nullptr,
+            /*resolved_proc_alias=*/std::nullopt, records_,
+            processed_invocations_);
         XLS_RETURN_IF_ERROR(spawnee->Accept(&visitor));
       }
 
@@ -446,8 +485,8 @@ class ConversionRecordVisitor : public AstNodeRecursiveVisitor {
 
       ConversionRecordVisitor next_visitor(
           p->owner(), canonical_initializer.next_type_info, include_tests_,
-          proc_id_factory_, top_, resolved_proc_alias_, records_,
-          processed_invocations_);
+          proc_id_factory_, top_, /*resolved_proc_alias=*/std::nullopt,
+          records_, processed_invocations_);
       XLS_RETURN_IF_ERROR(next_visitor.DefaultHandler(*next_fn));
 
       XLS_ASSIGN_OR_RETURN(
@@ -680,8 +719,11 @@ absl::StatusOr<std::vector<ConversionRecord>> GetConversionRecordsForEntry(
     top_fn = &p->next();
     visit_target = p;
   } else {
-    XLS_RET_CHECK(!resolved_proc_alias.has_value());
     ProcDef* p = std::get<ProcDef*>(entry);
+    if (resolved_proc_alias.has_value()) {
+      XLS_RET_CHECK(resolved_proc_alias->proc_def == p);
+      XLS_RET_CHECK(resolved_proc_alias->proc_def_initializer.has_value());
+    }
     std::optional<Function*> next_fn = GetProcNextFunction(p);
     XLS_RET_CHECK(next_fn.has_value())
         << "There should be either a user-written next function or a trivial "

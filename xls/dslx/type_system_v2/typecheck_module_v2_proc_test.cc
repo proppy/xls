@@ -2323,5 +2323,74 @@ impl Top {
 )",
               TypecheckSucceeds(::testing::_));
 }
+
+TEST(TypecheckV2ProcTest, ProcAliasTargetingParametricProcDef) {
+  EXPECT_THAT(R"(
+#![feature(explicit_state_access)]
+
+pub proc Counter<W: u32 = {u32:8}> {
+  out_s: chan<uN[W]> out,
+  cnt: uN[W],
+}
+
+impl Counter {
+  pub fn new(out_s: chan<uN[W]> out) -> Self {
+    Self { out_s, cnt: uN[W]:0 }
+  }
+  fn next(self) {
+    let c = read(self.cnt);
+    send(join(), self.out_s, c);
+    write(self.cnt, c + uN[W]:1);
+  }
+}
+
+pub proc Counter8 = Counter<u32:8>;
+pub proc CounterDefault = Counter;
+pub type Counter8Type = Counter<u32:8>;
+)",
+              TypecheckSucceeds(::testing::_));
+}
+
+TEST(TypecheckV2ProcTest, ProcAliasTargetingProcDefWithoutImplFails) {
+  EXPECT_THAT(R"(
+#![feature(explicit_state_access)]
+
+pub proc NoImpl<W: u32> {
+  cnt: uN[W],
+}
+
+pub proc Bad = NoImpl<u32:8>;
+)",
+              TypecheckFails(HasSubstr("does not have an impl")));
+
+  // A `type` alias to a `ProcDef` without an `impl` still typechecks normally.
+  EXPECT_THAT(R"(
+#![feature(explicit_state_access)]
+
+pub proc NoImpl<W: u32> {
+  cnt: uN[W],
+}
+
+pub type Ok = NoImpl<u32:8>;
+)",
+              TypecheckSucceeds(::testing::_));
+}
+
+TEST(TypecheckV2ProcTest, ProcAliasTargetingLegacyProcWithDefaultParametric) {
+  EXPECT_THAT(R"(
+proc Foo<N: u32 = {u32:16}> {
+  c: chan<uN[N]> out;
+  init { uN[N]:1 }
+  config(output_c: chan<uN[N]> out) { (output_c,) }
+  next(i: uN[N]) {
+    let _tok = send(join(), c, i);
+    i + uN[N]:1
+  }
+}
+
+pub proc FooDefault = Foo;
+)",
+              TypecheckSucceeds(::testing::_));
+}
 }  // namespace
 }  // namespace xls::dslx

@@ -10810,5 +10810,221 @@ fn f() -> u5 {
   EXPECT_THAT(converted, HasSubstr("__test_module__State__new__24_5"));
   EXPECT_THAT(converted, HasSubstr("__test_module__State__reset__24_5"));
 }
+
+TEST_F(IrConverterTest, ProcDefProcAliasTop) {
+  constexpr std::string_view kProgram = R"(
+#![feature(explicit_state_access)]
+
+pub proc Counter<W: u32 = {u32:8}> {
+  out_s: chan<uN[W]> out,
+  cnt: uN[W],
+}
+
+impl Counter {
+  pub fn new(out_s: chan<uN[W]> out) -> Self {
+    Self { out_s, cnt: uN[W]:0 }
+  }
+  fn next(self) {
+    let c = read(self.cnt);
+    send(join(), self.out_s, c);
+    write(self.cnt, c + uN[W]:1);
+  }
+}
+
+pub proc Counter8 = Counter<u32:8>;
+pub proc CounterDefault = Counter;
+pub proc Counter16 = Counter<16>;
+)";
+  {
+    auto import_data = CreateImportDataForTest();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Counter8", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __test_module__Counter8_next<_out_s: "
+                          "bits[8] out>"));
+  }
+  {
+    auto import_data = CreateImportDataForTest();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "CounterDefault", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __test_module__CounterDefault_next<_out_s: "
+                          "bits[8] out>"));
+  }
+  {
+    auto import_data = CreateImportDataForTest();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Counter16", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __test_module__Counter16_next<_out_s: "
+                          "bits[16] out>"));
+  }
+}
+
+TEST_F(IrConverterTest, ProcDefTypeAliasTop) {
+  constexpr std::string_view kProgram = R"(
+#![feature(explicit_state_access)]
+import std;
+
+pub proc Counter<N: u32, W: u32 = {std::clog2<u32:32>(N)}> {
+  out_s: chan<uN[W]> out,
+  cnt: uN[W],
+}
+
+impl Counter {
+  pub fn new(out_s: chan<uN[W]> out) -> Self {
+    Self { out_s, cnt: uN[W]:0 }
+  }
+  fn next(self) {
+    let c = read(self.cnt);
+    send(join(), self.out_s, c);
+    write(self.cnt, c + uN[W]:1);
+  }
+}
+
+pub type Counter24 = Counter<u32:24>;
+pub type Counter24Chain = Counter24;
+)";
+  {
+    auto import_data = CreateImportDataForTest();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Counter24", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __test_module__Counter24_next<_out_s: "
+                          "bits[5] out>"));
+  }
+  {
+    auto import_data = CreateImportDataForTest();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Counter24Chain", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __test_module__Counter24Chain_next<_out_s: "
+                          "bits[5] out>"));
+  }
+}
+
+TEST_F(IrConverterTest, ProcDefAliasToImportedProcDef) {
+  constexpr std::string_view kImported = R"(
+#![feature(explicit_state_access)]
+
+pub proc Counter<W: u32 = {u32:8}> {
+  out_s: chan<uN[W]> out,
+  cnt: uN[W],
+}
+
+impl Counter {
+  pub fn new(out_s: chan<uN[W]> out) -> Self {
+    Self { out_s, cnt: uN[W]:0 }
+  }
+  fn next(self) {
+    let c = read(self.cnt);
+    send(join(), self.out_s, c);
+    write(self.cnt, c + uN[W]:1);
+  }
+}
+)";
+  constexpr std::string_view kProgram = R"(
+#![feature(explicit_state_access)]
+import imported;
+
+pub proc Counter8 = imported::Counter<u32:8>;
+pub type Counter8Type = imported::Counter<u32:8>;
+)";
+  {
+    ImportData import_data = CreateImportDataForTest();
+    XLS_EXPECT_OK(
+        ParseAndTypecheck(kImported, "imported.x", "imported", &import_data));
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Counter8", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __imported__Counter8_next<_out_s: "
+                          "bits[8] out>"));
+  }
+  {
+    ImportData import_data = CreateImportDataForTest();
+    XLS_EXPECT_OK(
+        ParseAndTypecheck(kImported, "imported.x", "imported", &import_data));
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Counter8Type", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __imported__Counter8Type_next<_out_s: "
+                          "bits[8] out>"));
+  }
+}
+
+TEST_F(IrConverterTest, ProcDefAliasWithChildSpawnAndHelperCall) {
+  constexpr std::string_view kProgram = R"(
+#![feature(explicit_state_access)]
+
+fn bump<W: u32>(x: uN[W]) -> uN[W] {
+  x + uN[W]:1
+}
+
+proc Child<W: u32> {
+  in_r: chan<uN[W]> in,
+  out_s: chan<uN[W]> out,
+}
+
+impl Child {
+  pub fn new(in_r: chan<uN[W]> in, out_s: chan<uN[W]> out) -> Self {
+    Self { in_r, out_s }
+  }
+  fn next(self) {
+    let (tok, v) = recv(join(), self.in_r);
+    send(tok, self.out_s, bump<W>(v));
+  }
+}
+
+pub proc Top<W: u32> {
+  to_child: chan<uN[W]> out,
+  cnt: uN[W],
+}
+
+impl Top {
+  pub fn new(out_s: chan<uN[W]> out) -> Self {
+    let (to_child, from_parent) = chan<uN[W]>("link");
+    Child<W>::new(from_parent, out_s).spawn();
+    Self { to_child, cnt: uN[W]:0 }
+  }
+  fn next(self) {
+    let c = read(self.cnt);
+    send(join(), self.to_child, bump<W>(c));
+    write(self.cnt, bump<W>(c));
+  }
+}
+
+pub proc Top8 = Top<u32:8>;
+pub type Top8Type = Top<u32:8>;
+)";
+  {
+    auto import_data = CreateImportDataForTest();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Top8", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __test_module__Top8_next<_out_s: "
+                          "bits[8] out>"));
+    EXPECT_THAT(converted, HasSubstr("proc __test_module__Child__8_next"));
+    EXPECT_THAT(converted, HasSubstr("fn __test_module__bump__8"));
+  }
+  {
+    auto import_data = CreateImportDataForTest();
+    XLS_ASSERT_OK_AND_ASSIGN(
+        std::string converted,
+        ConvertOneFunctionForTest(kProgram, "Top8Type", import_data));
+    EXPECT_THAT(converted,
+                HasSubstr("top proc __test_module__Top8Type_next<_out_s: "
+                          "bits[8] out>"));
+    EXPECT_THAT(converted, HasSubstr("proc __test_module__Child__8_next"));
+    EXPECT_THAT(converted, HasSubstr("fn __test_module__bump__8"));
+  }
+}
 }  // namespace
 }  // namespace xls::dslx

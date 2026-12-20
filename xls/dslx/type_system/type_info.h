@@ -93,15 +93,6 @@ struct SpawnData {
   InterpValue init_value;
 };
 
-// The information for a `ProcAlias` that is resolved during type inference.
-struct ResolvedProcAlias {
-  std::string name;
-  Proc* proc;
-  ParametricEnv env;
-  TypeInfo* config_type_info;
-  TypeInfo* next_type_info;
-};
-
 // A decorated ProcInitializer-type InterpValue with the TypeInfo's and
 // ParametricEnv for the instantiated proc. We can't put this all inside the
 // InterpValue because it would create a dependency cycle.
@@ -111,6 +102,18 @@ struct ProcInitializerWithTypeInfo {
   ParametricEnv constructor_env;
   InterpValue initializer;
   bool test_only = false;
+};
+
+// The information for a `ProcAlias` (or a top-eligible `TypeAlias` targeting a
+// `ProcDef`) that is resolved during type inference.
+struct ResolvedProcAlias {
+  std::string name;
+  Proc* proc = nullptr;
+  ProcDef* proc_def = nullptr;
+  ParametricEnv env;
+  TypeInfo* config_type_info = nullptr;
+  TypeInfo* next_type_info = nullptr;
+  std::optional<ProcInitializerWithTypeInfo> proc_def_initializer;
 };
 
 // Parametric instantiation information related to an invocation AST node.
@@ -334,16 +337,25 @@ class TypeInfo {
     dict_[key] = std::move(value);
   }
 
-  // Used by type inference to set the resolved data for a `ProcAlias`.
-  void SetResolvedProcAlias(const ProcAlias* alias,
-                            ResolvedProcAlias resolved) {
+  // Used by type inference to set the resolved data for a `ProcAlias` or a
+  // top-eligible `TypeAlias` targeting a `ProcDef`.
+  void SetResolvedProcAlias(const AstNode* alias, ResolvedProcAlias resolved) {
     resolved_proc_aliases_[alias] = std::move(resolved);
   }
 
   // Used by phases downstream of type inference to retrieve a proc alias
   // resolution result.
-  const ResolvedProcAlias& GetResolvedProcAlias(const ProcAlias* alias) {
+  const ResolvedProcAlias& GetResolvedProcAlias(const AstNode* alias) const {
     return resolved_proc_aliases_.at(alias);
+  }
+
+  std::optional<ResolvedProcAlias> GetResolvedProcAliasOption(
+      const AstNode* alias) const {
+    if (auto it = resolved_proc_aliases_.find(alias);
+        it != resolved_proc_aliases_.end()) {
+      return it->second;
+    }
+    return std::nullopt;
   }
 
   // Attempts to resolve AST node 'key' in the node-to-type dictionary.
@@ -454,6 +466,8 @@ class TypeInfo {
   absl::Status NoteProcNextInvocation(const Invocation* invocation,
                                       ParametricEnv env,
                                       InterpValue external_proc_initializer);
+  absl::Status SetCanonicalProcNextTypeInfo(
+      const InterpValue& canonical_initializer, TypeInfo* next_type_info);
   absl::StatusOr<ProcInitializerWithTypeInfo> GetCanonicalProcInitializer(
       const InterpValue& external_initializer);
 
@@ -600,8 +614,7 @@ class TypeInfo {
   // Maps a Proc to the TypeInfo used for its top-level typechecking.
   absl::flat_hash_map<const Proc*, TypeInfo*> top_level_proc_type_info_;
 
-  absl::flat_hash_map<const ProcAlias*, ResolvedProcAlias>
-      resolved_proc_aliases_;
+  absl::flat_hash_map<const AstNode*, ResolvedProcAlias> resolved_proc_aliases_;
   absl::flat_hash_map<const Proc*, std::vector<SpawnData>> spawns_;
 
   // Initializers for each callee proc.

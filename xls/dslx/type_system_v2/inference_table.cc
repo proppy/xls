@@ -412,6 +412,31 @@ class InferenceTableImpl : public InferenceTable {
     return result;
   }
 
+  absl::StatusOr<ParametricContext*> AddProcDefAliasParametricContext(
+      const AstNode& alias, const ProcDef& proc_def, const Function& fn,
+      const ParametricEnv& env,
+      absl::flat_hash_map<const NameDef*, ExprOrType> value_exprs,
+      const TypeAnnotation* self_type, TypeInfo* ti) override {
+    VLOG(5) << "Add proc def alias context: " << alias.ToString()
+            << " for fn: " << fn.identifier();
+    auto context = std::make_unique<ParametricContext>(
+        parametric_contexts_.size(), &alias,
+        ParametricInvocationDetails{.callee = &fn,
+                                    .caller = std::nullopt,
+                                    .parametric_free_function_type = nullptr,
+                                    .target_struct_or_proc_def = &proc_def},
+        ti, /*parent_context=*/std::nullopt, self_type);
+    ParametricContext* result = context.get();
+    parametric_contexts_.push_back(std::move(context));
+    mutable_parametric_context_data_.emplace(result,
+                                             MutableParametricContextData{});
+    SetParametricEnv(result, env);
+    SetParametricValueExprs(result, std::move(value_exprs));
+    XLS_RETURN_IF_ERROR(
+        AddStructBindingAnnotationsForContext(&proc_def, env, result));
+    return result;
+  }
+
   bool MapToCanonicalInvocationTypeInfo(ParametricContext* parametric_context,
                                         ParametricEnv env) override {
     CHECK(parametric_context->is_invocation());

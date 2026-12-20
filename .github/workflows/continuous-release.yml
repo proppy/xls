@@ -88,6 +88,7 @@ jobs:
           bazel test -c opt --local_ram_resources=12288 --test_output=errors -- \
             //xls/codegen:maybe_materialize_fifos_pass_test \
             //xls/dslx/ir_convert:ir_converter_test \
+            //xls/dslx/type_system_v2:typecheck_module_v2_proc_test \
             //xls/dslx/type_system_v2:typecheck_module_v2_struct_test \
             //xls/estimators/delay_model:delay_estimators_test \
             //xls/estimators/delay_model/models:all \

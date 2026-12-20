@@ -3946,19 +3946,30 @@ absl::Status FunctionConverter::HandleChannelDecl(const ChannelDecl* node) {
 
 absl::Status FunctionConverter::InitProcDefBuilder(const ProcDef* proc_def,
                                                    const ParametricEnv& env) {
-  absl::btree_set<std::string> parametric_keys;
+  std::string mangled_name;
+  if (is_top_ && proc_id_.has_value() && proc_id_->alias_name.has_value()) {
+    // Don't include the parametrics for the target proc in the mangled name of
+    // a proc alias.
+    XLS_ASSIGN_OR_RETURN(
+        mangled_name,
+        MangleDslxName(proc_def->owner()->name(), *proc_id_->alias_name,
+                       CallingConvention::kProcNext,
+                       absl::btree_set<std::string>{}));
+  } else {
+    absl::btree_set<std::string> parametric_keys;
 
-  // Include parametric values in the mangled names of non-top procs only.
-  if (!is_top_) {
-    for (const ParametricBinding* binding : proc_def->parametric_bindings()) {
-      parametric_keys.insert(binding->identifier());
+    // Include parametric values in the mangled names of non-top procs only.
+    if (!is_top_) {
+      for (const ParametricBinding* binding : proc_def->parametric_bindings()) {
+        parametric_keys.insert(binding->identifier());
+      }
     }
-  }
 
-  XLS_ASSIGN_OR_RETURN(
-      std::string mangled_name,
-      MangleDslxName(proc_def->owner()->name(), proc_def->identifier(),
-                     CallingConvention::kProcNext, parametric_keys, env));
+    XLS_ASSIGN_OR_RETURN(
+        mangled_name,
+        MangleDslxName(proc_def->owner()->name(), proc_def->identifier(),
+                       CallingConvention::kProcNext, parametric_keys, env));
+  }
   auto unique_builder =
       std::make_unique<ProcBuilder>(NewStyleProc{}, mangled_name, package());
   ProcBuilder* builder = unique_builder.get();
