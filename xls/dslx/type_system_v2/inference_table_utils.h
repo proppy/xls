@@ -26,6 +26,7 @@
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/interp_value.h"
 #include "xls/dslx/type_system/type.h"
+#include "xls/dslx/type_system_v2/import_utils.h"
 #include "xls/dslx/type_system_v2/inference_table.h"
 
 namespace xls::dslx {
@@ -91,6 +92,14 @@ absl::StatusOr<std::optional<ColonRef*>> ConvertGenericColonRefToDirect(
     const InferenceTable& table, const ImportData& import_data,
     std::optional<const ParametricContext*> parametric_context,
     const ColonRef* colon_ref);
+
+// Like `GetStructOrProcRefForSubject(colon_ref, import_data)`, but resolves a
+// `Self` subject using `parametric_context->self_type()` when available so that
+// `Self::...` inside a parametric struct/proc impl retains its concrete
+// parametrics.
+absl::StatusOr<std::optional<StructOrProcRef>> GetStructOrProcRefForSubject(
+    const ColonRef* colon_ref, const ImportData& import_data,
+    std::optional<const ParametricContext*> parametric_context);
 
 // Determines if the given `type_variable` has any annotations in the table
 // that were explicitly written in the DSLX source.

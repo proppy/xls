@@ -325,7 +325,8 @@ class Visitor : public AstNodeVisitorWithDefault {
     if (target_is_constant_def) {
       XLS_ASSIGN_OR_RETURN(
           std::optional<StructOrProcRef> struct_or_proc,
-          GetStructOrProcRefForSubject(direct_colon_ref, import_data_));
+          GetStructOrProcRefForSubject(direct_colon_ref, import_data_,
+                                       parametric_context_));
       if (struct_or_proc.has_value() && struct_or_proc->def->IsParametric()) {
         XLS_ASSIGN_OR_RETURN(
             const ParametricContext* struct_context,

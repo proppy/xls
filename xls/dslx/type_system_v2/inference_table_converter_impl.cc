@@ -1726,8 +1726,10 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
           XLS_RETURN_IF_ERROR(
               table_.AddTypeAnnotationToVariableForParametricContext(
                   struct_context, binding, cleansed_type));
-          ti->NoteConstExpr(binding->name_def(),
-                            InterpValue::MakeTypeReference(cleansed_type));
+          InterpValue type_ref = InterpValue::MakeTypeReference(cleansed_type);
+          ti->NoteConstExpr(binding->name_def(), type_ref);
+          env_values.emplace(binding->identifier(), type_ref);
+          table_.SetParametricEnv(struct_context, ParametricEnv(env_values));
         }
         if (cleansed_type != nullptr) {
           canonical_parametrics[i] = const_cast<TypeAnnotation*>(cleansed_type);
@@ -1742,16 +1744,19 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
         value = it->second;
         value_exprs.emplace(binding->name_def(), ref.parametrics[i]);
       } else {
-        // Defaulted values are not placed in the env due to a chicken-and-egg
-        // problem (plus the fact that they would be superfluous as key data).
-        // However, `GenerateParametricStructEnv` does ensure that any such
-        // bindings do have a default expr.
+        // Defaulted values are not placed in the lookup key env due to a
+        // chicken-and-egg problem (plus they are superfluous as key data), but
+        // once evaluated they must be recorded in the struct context's
+        // ParametricEnv so subsequent derived defaults and impl invocations
+        // (including IR conversion) observe all struct bindings.
         value_exprs.emplace(binding->name_def(),
                             *binding->default_expr_or_type());
         XLS_ASSIGN_OR_RETURN(
             value, evaluator_->Evaluate(ParametricContextScopedExpr(
                        struct_context, binding->type_annotation(),
                        std::get<Expr*>(*binding->default_expr_or_type()))));
+        env_values.emplace(binding->identifier(), *value);
+        table_.SetParametricEnv(struct_context, ParametricEnv(env_values));
       }
       XLS_RETURN_IF_ERROR(PropagateGenericTypeToParametric(
           binding, value_exprs.at(binding->name_def()), parent_context,
@@ -1789,6 +1794,8 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
         ->SetSelfType(CreateStructOrProcAnnotation(
             module_, const_cast<StructDefBase*>(ref.def),
             std::move(canonical_parametrics), std::nullopt));
+    table_.SetParametricEnv(struct_context,
+                            ParametricEnv(std::move(env_values)));
     table_.SetParametricValueExprs(struct_context, std::move(value_exprs));
     if (ref.def->impl().has_value()) {
       const Impl* impl = *ref.def->impl();
@@ -3685,7 +3692,8 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
       return existing;
     }
     XLS_ASSIGN_OR_RETURN(std::optional<StructOrProcRef> struct_ref,
-                         GetStructOrProcRefForSubject(colon_ref, import_data_));
+                         GetStructOrProcRefForSubject(colon_ref, import_data_,
+                                                      parametric_context));
     if (!struct_ref.has_value()) {
       return std::nullopt;
     }

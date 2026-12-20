@@ -10741,5 +10741,74 @@ fn f_splat(depth: u32) -> ChannelConfig {
                            ConvertModuleForTest(kProgram));
   ExpectIr(converted);
 }
+
+TEST_F(IrConverterTest, TypeAliasStaticImplCallWithDefaultedDerivedParametric) {
+  constexpr std::string_view kProgram = R"(
+import std;
+
+pub struct State<N: u32, W: u32 = {std::clog2<u32:32>(N)}> {
+  x: uN[W],
+}
+
+impl State {
+  pub fn new() -> Self {
+    Self { x: uN[W]:0 }
+  }
+}
+
+type State24 = State<u32:24>;
+
+fn f() -> u5 {
+  State24::new().x
+}
+)";
+  XLS_ASSERT_OK_AND_ASSIGN(std::string converted,
+                           ConvertModuleForTest(kProgram));
+  EXPECT_THAT(converted, HasSubstr("fn __test_module__f() -> bits[5]"));
+  EXPECT_THAT(converted, HasSubstr("__test_module__State__new__24_5"));
+}
+
+TEST_F(IrConverterTest, ParametricImplSelfAssociatedFunctionCall) {
+  constexpr std::string_view kProgram = R"(
+import std;
+
+pub struct State<N: u32, W: u32 = {std::clog2<u32:32>(N)}> {
+  x: uN[W],
+}
+
+impl State {
+  const INIT: uN[W] = uN[W]:0;
+
+  fn helper(v: uN[W]) -> Self {
+    Self { x: v }
+  }
+
+  pub fn new() -> Self {
+    Self::helper(Self::INIT)
+  }
+
+  pub fn reset(self) -> Self {
+    Self::helper(Self::INIT)
+  }
+}
+
+type State24 = State<u32:24>;
+
+fn reset_state<M: u32>(s: State<M>) -> State<M> {
+  s.reset()
+}
+
+fn f() -> u5 {
+  let s = State24::new();
+  reset_state<u32:24>(s).x
+}
+)";
+  XLS_ASSERT_OK_AND_ASSIGN(std::string converted,
+                           ConvertModuleForTest(kProgram));
+  EXPECT_THAT(converted, HasSubstr("fn __test_module__f() -> bits[5]"));
+  EXPECT_THAT(converted, HasSubstr("__test_module__State__helper__24_5"));
+  EXPECT_THAT(converted, HasSubstr("__test_module__State__new__24_5"));
+  EXPECT_THAT(converted, HasSubstr("__test_module__State__reset__24_5"));
+}
 }  // namespace
 }  // namespace xls::dslx

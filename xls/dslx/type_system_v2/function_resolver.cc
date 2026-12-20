@@ -119,7 +119,8 @@ class FunctionResolverImpl : public FunctionResolver {
 
       XLS_ASSIGN_OR_RETURN(
           std::optional<StructOrProcRef> struct_or_proc_ref,
-          GetStructOrProcRefForSubject(colon_ref, import_data_));
+          GetStructOrProcRefForSubject(colon_ref, import_data_,
+                                       caller_context));
       if (struct_or_proc_ref.has_value() &&
           struct_or_proc_ref->def->IsParametric()) {
         XLS_ASSIGN_OR_RETURN(
@@ -205,6 +206,7 @@ class FunctionResolverImpl : public FunctionResolver {
             target_struct_context,
             parametric_struct_instantiator_.GetOrCreateParametricStructContext(
                 caller_context, *struct_or_proc_ref, callee));
+        target_object_type = (*target_struct_context)->self_type();
       }
 
       // The function may be in a derived trait.

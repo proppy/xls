@@ -3069,5 +3069,71 @@ fn top() -> u32 {
                                "'Foo'.")));
 }
 
+TEST(TypecheckV2StructTest,
+     TypeAliasStaticImplCallWithDefaultedDerivedParametric) {
+  EXPECT_THAT(R"(
+fn derived_width(n: u32) -> u32 {
+  n + u32:1
+}
+
+pub struct State<N: u32, W: u32 = {derived_width(N)}> {
+  x: uN[W],
+}
+
+impl State {
+  pub fn new() -> Self {
+    Self { x: uN[W]:0 }
+  }
+}
+
+type State4 = State<u32:4>;
+
+fn top() -> u5 {
+  State4::new().x
+}
+)",
+              TypecheckSucceeds(HasNodeWithType("top", "() -> uN[5]")));
+}
+
+TEST(TypecheckV2StructTest, ParametricImplSelfAssociatedCalls) {
+  EXPECT_THAT(R"(
+fn derived_width(n: u32) -> u32 {
+  n + u32:1
+}
+
+pub struct State<N: u32, W: u32 = {derived_width(N)}> {
+  x: uN[W],
+}
+
+impl State {
+  const INIT: uN[W] = uN[W]:0;
+
+  fn helper(v: uN[W]) -> Self {
+    Self { x: v }
+  }
+
+  pub fn new() -> Self {
+    Self::helper(Self::INIT)
+  }
+
+  pub fn reset(self) -> Self {
+    Self::helper(Self::INIT)
+  }
+}
+
+type State4 = State<u32:4>;
+
+fn reset_state<M: u32>(s: State<M>) -> State<M> {
+  s.reset()
+}
+
+fn top() -> u5 {
+  let s = State4::new();
+  reset_state<u32:4>(s).x
+}
+)",
+              TypecheckSucceeds(HasNodeWithType("top", "() -> uN[5]")));
+}
+
 }  // namespace
 }  // namespace xls::dslx

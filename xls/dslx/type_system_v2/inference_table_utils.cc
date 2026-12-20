@@ -300,6 +300,17 @@ absl::StatusOr<std::optional<ColonRef*>> ConvertGenericColonRefToDirect(
       *colon_ref->owner()->file_table());
 }
 
+absl::StatusOr<std::optional<StructOrProcRef>> GetStructOrProcRefForSubject(
+    const ColonRef* colon_ref, const ImportData& import_data,
+    std::optional<const ParametricContext*> parametric_context) {
+  if (std::holds_alternative<SelfTypeAnnotation*>(colon_ref->subject()) &&
+      parametric_context.has_value() &&
+      (*parametric_context)->self_type().has_value()) {
+    return GetStructOrProcRef(*(*parametric_context)->self_type(), import_data);
+  }
+  return GetStructOrProcRefForSubject(colon_ref, import_data);
+}
+
 bool VariableHasAnyExplicitTypeAnnotations(
     const InferenceTable& table,
     std::optional<const ParametricContext*> parametric_context,
